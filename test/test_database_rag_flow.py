@@ -109,6 +109,13 @@ def test_get_prompt_context_parts_keeps_stable_oldest_anchor(monkeypatch, tmp_pa
     monkeypatch.setenv("RAG_ENABLED", "0")
     database.init_db()
 
+    async def fake_embed_message_content(username, content):
+        return np.array([1.0, 0.0], dtype=np.float32), EmbeddingMetadata(
+            backend="test", model="test-model", dim=2, signature="test:2",
+        )
+
+    monkeypatch.setattr(database, "_embed_message_content", fake_embed_message_content)
+
     async def _run() -> tuple[list[str], list[str]]:
         for number in range(1, 7):
             await database.add_message(300, "u", f"message-{number}")
@@ -246,9 +253,9 @@ def test_reindex_message_embeddings_rewrites_signature(monkeypatch, tmp_path):
 
     asyncio.run(_seed())
 
-    async def fake_embed_message_content(username: str, content: str):
-        vector = np.array([0.25, 0.75], dtype=np.float32)
-        return vector, EmbeddingMetadata(
+    async def fake_embed_texts_with_metadata(texts, *, model_name=None):
+        vectors = [np.array([0.25, 0.75], dtype=np.float32) for _ in texts]
+        return vectors, EmbeddingMetadata(
             backend="fastembed",
             model="new-model",
             dim=2,
@@ -263,7 +270,7 @@ def test_reindex_message_embeddings_rewrites_signature(monkeypatch, tmp_path):
             signature="fastembed:new-model",
         )
 
-    monkeypatch.setattr(database, "_embed_message_content", fake_embed_message_content)
+    monkeypatch.setattr(database, "embed_texts_with_metadata", fake_embed_texts_with_metadata)
     monkeypatch.setattr(database, "get_runtime_embedding_metadata", fake_runtime_metadata)
 
     result = asyncio.run(database.reindex_message_embeddings())

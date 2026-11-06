@@ -6,6 +6,8 @@ import re
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from telegram.error import BadRequest
+
 OUTPUT_DIR = "output"
 logger = logging.getLogger(__name__)
 
@@ -102,6 +104,26 @@ async def _delete_message_if_exists(message) -> None:
             await message.delete()
         except Exception as exc:
             logger.warning("Failed to delete Telegram message during cleanup: %s", exc)
+
+
+async def _safe_edit_message_text(message, text: str) -> None:
+    """Edit a status message, tolerating Telegram "not modified" races.
+
+    Telegram raises ``BadRequest`` when the new text equals the current text
+    or the message was already deleted; neither is a real failure for a
+    progress/status line, so they are swallowed here. Other exceptions
+    propagate to the caller's error handling, preserving prior behavior.
+    """
+    if not message:
+        return
+    try:
+        await message.edit_text(text)
+    except BadRequest as exc:
+        detail = str(exc).lower()
+        if "not modified" in detail or "message to edit not found" in detail or "message can't be edited" in detail:
+            logger.debug("Skipping status message edit rejected by Telegram: %s", exc)
+            return
+        raise
 
 
 def _extract_video_url(message_text: str) -> Optional[str]:

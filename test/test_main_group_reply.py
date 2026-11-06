@@ -880,3 +880,80 @@ def test_group_reply_pipeline_caps_danger_followups(monkeypatch):
     asyncio.run(main._handle_group_ai_reply_pipeline(update, "我现在还是很难受"))
 
     assert update.message.replies == ["小小宫还在听着，你想说什么就说吧。"]
+
+
+def test_group_reply_consumes_support_followup_only_after_successful_send(monkeypatch):
+    update = _FakeUpdate()
+    update.message = _FakeMessage(text="谢谢你听我讲完这些", message_id=808)
+    update.message.from_user = _FakeUser(name="UserA", is_bot=False, username="user_a", user_id=10101)
+    update.effective_user = update.message.from_user
+    state = main._SupportState(
+        expires_at=main.time.monotonic() + 600,
+        followups_remaining=1,
+    )
+    main._SUPPORT_STATES[(1, "tg_user:10101")] = state
+    _stub_group_reply_pipeline(
+        monkeypatch,
+        generate_return=GeneratedGroupReply(
+            reply_content="我在呢，继续说，我听着。",
+            support_level="emotional",
+        ),
+    )
+
+    async def failing_reply_text(text):
+        raise RuntimeError("telegram unreachable")
+
+    update.message.reply_text = failing_reply_text
+
+    asyncio.run(main._handle_group_ai_reply_pipeline(update, "谢谢你听我讲完这些"))
+
+    # The send failed, so the user's remaining follow-up budget must be intact.
+    assert state.followups_remaining == 1
+    assert main._support_state_for(1, "tg_user:10101") is state
+
+    # Once the reply actually goes out, the follow-up count is consumed.
+    async def working_reply_text(text):
+        update.message.replies.append(text)
+        return SimpleNamespace(message_id=9001)
+
+    update.message.reply_text = working_reply_text
+
+    asyncio.run(main._handle_group_ai_reply_pipeline(update, "谢谢你听我讲完这些"))
+
+    assert state.followups_remaining == 0
+    assert update.message.replies == ["我在呢，继续说，我听着。"]
+
+
+@pytest.mark.parametrize("support_level", ["emotional", "explicit_current_danger", "normal"])
+def test_sent_reply_updates_support_state_even_if_history_write_fails(monkeypatch, support_level):
+    update = _FakeUpdate()
+    update.message = _FakeMessage(text="谢谢你听我讲完这些", message_id=809)
+    update.message.from_user = _FakeUser(name="UserA", username="user_a", user_id=10101)
+    update.effective_user = update.message.from_user
+    if support_level != "explicit_current_danger":
+        main._SUPPORT_STATES[(1, "tg_user:10101")] = main._SupportState(
+            expires_at=main.time.monotonic() + 600, followups_remaining=1,
+        )
+    _stub_group_reply_pipeline(
+        monkeypatch,
+        generate_return=GeneratedGroupReply(reply_content="我在听。", support_level=support_level),
+    )
+    failed_writes = []
+
+    async def fail_bot_history(*, username, **kwargs):
+        if username == main.BOT_HISTORY_USERNAME:
+            failed_writes.append(username)
+            raise RuntimeError("history database unavailable")
+
+    monkeypatch.setattr(main, "add_message", fail_bot_history)
+
+    asyncio.run(main._handle_group_ai_reply_pipeline(update, update.message.text))
+
+    assert update.message.replies == ["我在听。"]
+    assert failed_writes == [main.BOT_HISTORY_USERNAME]
+    state = main._support_state_for(1, "tg_user:10101")
+    if support_level == "normal":
+        assert state is None
+    else:
+        assert state is not None
+        assert state.followups_remaining == (1 if support_level == "explicit_current_danger" else 0)

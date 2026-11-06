@@ -6,12 +6,14 @@ import httpx
 import re
 import os
 import hashlib
+import json
+import math
 import subprocess
 import logging
+from fractions import Fraction
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 TELEGRAM_VIDEO_MAX_SIZE_BYTES = 50 * 1024 * 1024
-COMPRESSION_TARGET_RATIO = 0.96
 MAX_FILENAME_BYTES = 240
 logger = logging.getLogger(__name__)
 
@@ -104,6 +106,13 @@ def _build_ydl_base_opts(url: str) -> dict:
     return ydl_opts
 
 
+def _configure_bilibili_extractor(ydl, url: str) -> None:
+    if _is_bilibili_url(url):
+        from app.bilibili_compat import BiliBiliCompatIE
+
+        ydl.add_info_extractor(BiliBiliCompatIE())
+
+
 def _truncate_filename_component(component: str, extension: str = '', *, suffix: str = '') -> str:
     normalized_component = (component or '').strip() or 'video'
     extension = extension or ''
@@ -157,6 +166,63 @@ def _build_compressed_output_path(input_path: str) -> str:
     compressed_stem = _truncate_filename_component(stem, '.mp4', suffix='_compressed')
     return os.path.join(directory, f'{compressed_stem}_compressed.mp4')
 
+
+def _compression_video_filter(max_height: Optional[int] = None) -> str:
+    # Bake the display aspect into square pixels. Merely preserving SAR lets
+    # clients that infer the shape from width/height display anamorphic video
+    # as a square. FFmpeg applies the input rotation before this filter.
+    height = 'ih' if max_height is None else f'min(ih,{max_height})'
+    return (
+        f"scale=w='max(2,trunc(({height})*dar/2)*2)':"
+        f"h='max(2,trunc(({height})/2)*2)',setsar=1"
+    )
+
+
+async def get_video_send_metadata(input_path: str) -> dict[str, int]:
+    """Read display dimensions for Telegram, including SAR and rotation."""
+    def probe():
+        try:
+            result = subprocess.run(
+                [
+                    'ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                    '-show_entries',
+                    'stream=width,height,sample_aspect_ratio,duration:stream_tags=rotate:stream_side_data=rotation:format=duration',
+                    '-of', 'json', input_path,
+                ],
+                check=True, capture_output=True, text=True, timeout=15,
+            )
+            payload = json.loads(result.stdout)
+            stream = payload['streams'][0]
+            width, height = int(stream['width']), int(stream['height'])
+            if width <= 0 or height <= 0:
+                return {}
+            try:
+                sar = Fraction(str(stream.get('sample_aspect_ratio') or '1:1').replace(':', '/'))
+            except (ValueError, ZeroDivisionError):
+                sar = Fraction(1)
+            if sar <= 0:
+                sar = Fraction(1)
+            width = max(1, round(width * sar))
+            rotation = next(
+                (side['rotation'] for side in stream.get('side_data_list', []) if 'rotation' in side),
+                (stream.get('tags') or {}).get('rotate', 0),
+            )
+            if round(float(rotation)) % 360 in {90, 270}:
+                width, height = height, width
+            metadata = {'width': width, 'height': height}
+            duration = (payload.get('format') or {}).get('duration') or stream.get('duration')
+            if duration and duration != 'N/A':
+                seconds = float(duration)
+                if math.isfinite(seconds) and seconds > 0:
+                    metadata['duration'] = math.ceil(seconds)
+            return metadata
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError):
+            logger.debug('Could not probe video metadata for %s', input_path, exc_info=True)
+            return {}
+
+    return await asyncio.to_thread(probe)
+
+
 async def download_video_720p_h264(url, output_path='output/%(title)s.%(ext)s'):
     """
     Downloads a video from a URL to a 720p H.264 MP4 file asynchronously.
@@ -200,6 +266,7 @@ async def download_video_720p_h264(url, output_path='output/%(title)s.%(ext)s'):
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            _configure_bilibili_extractor(ydl, url)
             logger.info("Starting download for: %s", url)
             # Run the synchronous download method in a separate thread
             await loop.run_in_executor(
@@ -230,85 +297,105 @@ async def compress_video_if_needed(input_path: str, max_size_bytes: int = TELEGR
 
     compressed_path = _build_compressed_output_path(input_path)
 
-    target_size_bytes = min(max_size_bytes, max(1, int(max_size_bytes * COMPRESSION_TARGET_RATIO)))
     compression_attempts = [
-        {"preset": "fast", "crf": "30", "audio_bitrate": "96k", "video_filter": None},
+        {"preset": "fast", "crf": "30", "audio_bitrate": "96k", "max_height": None},
         {
             "preset": "medium",
             "crf": "34",
             "audio_bitrate": "80k",
-            "video_filter": "scale=-2:480:force_original_aspect_ratio=decrease",
+            "max_height": 480,
         },
         {
             "preset": "medium",
             "crf": "36",
             "audio_bitrate": "64k",
-            "video_filter": "scale=-2:360:force_original_aspect_ratio=decrease",
+            "max_height": 360,
         },
     ]
 
     loop = asyncio.get_running_loop()
     last_size_bytes: Optional[int] = None
-    for attempt_number, attempt in enumerate(compression_attempts, start=1):
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i", input_path,
-        ]
-        if attempt["video_filter"]:
-            cmd.extend(["-vf", str(attempt["video_filter"])])
-        cmd.extend(
-            [
-                "-c:v", "libx264",
-                "-preset", str(attempt["preset"]),
-                "-crf", str(attempt["crf"]),
-                "-c:a", "aac",
-                "-b:a", str(attempt["audio_bitrate"]),
-                "-movflags", "+faststart",
-                "-fs", str(target_size_bytes),
-                compressed_path,
+    compression_succeeded = False
+    try:
+        for attempt_number, attempt in enumerate(compression_attempts, start=1):
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-i", input_path,
             ]
-        )
-
-        try:
-            await loop.run_in_executor(
-                None,
-                functools.partial(
-                    subprocess.run,
-                    cmd,
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                ),
+            cmd.extend(["-vf", _compression_video_filter(attempt["max_height"])])
+            cmd.extend(
+                [
+                    "-c:v", "libx264",
+                    "-preset", str(attempt["preset"]),
+                    "-crf", str(attempt["crf"]),
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    "-b:a", str(attempt["audio_bitrate"]),
+                    "-movflags", "+faststart",
+                    "-map_metadata", "-1",
+                    "-metadata:s:v:0", "rotate=0",
+                    compressed_path,
+                ]
             )
-        except FileNotFoundError as exc:
-            raise RuntimeError("ffmpeg is required to compress oversized videos.") from exc
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(f"Failed to compress video: {exc.stderr}") from exc
 
-        if not os.path.exists(compressed_path):
-            raise RuntimeError("Compressed video file was not created.")
+            try:
+                compression_job = loop.run_in_executor(
+                    None,
+                    functools.partial(
+                        subprocess.run,
+                        cmd,
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    ),
+                )
+                try:
+                    await asyncio.shield(compression_job)
+                except asyncio.CancelledError:
+                    # Cancelling the await does not stop the executor's ffmpeg.
+                    # Wait for its file handle to close before cleaning up.
+                    try:
+                        await compression_job
+                    except Exception:
+                        pass
+                    raise
+            except FileNotFoundError as exc:
+                raise RuntimeError("ffmpeg is required to compress oversized videos.") from exc
+            except subprocess.CalledProcessError as exc:
+                raise RuntimeError(f"Failed to compress video: {exc.stderr}") from exc
 
-        last_size_bytes = os.path.getsize(compressed_path)
-        if last_size_bytes <= max_size_bytes:
-            return compressed_path
+            if not os.path.exists(compressed_path):
+                raise RuntimeError("Compressed video file was not created.")
 
-        logger.info(
-            "Compression attempt %d still exceeds Telegram size limit: %.2fMB > %.2fMB",
-            attempt_number,
-            last_size_bytes / (1024 * 1024),
-            max_size_bytes / (1024 * 1024),
+            last_size_bytes = os.path.getsize(compressed_path)
+            if last_size_bytes <= max_size_bytes:
+                compression_succeeded = True
+                return compressed_path
+
+            logger.info(
+                "Compression attempt %d still exceeds Telegram size limit: %.2fMB > %.2fMB",
+                attempt_number,
+                last_size_bytes / (1024 * 1024),
+                max_size_bytes / (1024 * 1024),
+            )
+
+        size_limit_mb = max_size_bytes / (1024 * 1024)
+        current_size_mb = (last_size_bytes or 0) / (1024 * 1024)
+        raise RuntimeError(
+            f"Compressed video still exceeds the {size_limit_mb:.1f}MB limit after {len(compression_attempts)} attempts "
+            f"(current size: {current_size_mb:.1f}MB)."
         )
+    finally:
+        if not compression_succeeded:
+            try:
+                os.remove(compressed_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.exception("Failed to remove incomplete compressed video: %s", compressed_path)
 
-    size_limit_mb = max_size_bytes / (1024 * 1024)
-    current_size_mb = (last_size_bytes or 0) / (1024 * 1024)
-    raise RuntimeError(
-        f"Compressed video still exceeds the {size_limit_mb:.1f}MB limit after {len(compression_attempts)} attempts "
-        f"(current size: {current_size_mb:.1f}MB)."
-    )
-
-    return compressed_path
 
 async def get_video_title(url: str) -> Optional[str]:
     """
@@ -324,6 +411,7 @@ async def get_video_title(url: str) -> Optional[str]:
     loop = asyncio.get_running_loop()
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            _configure_bilibili_extractor(ydl, url)
             # Use run_in_executor for the synchronous extract_info method
             info_dict = await loop.run_in_executor(
                 None, lambda: ydl.extract_info(url, download=False)

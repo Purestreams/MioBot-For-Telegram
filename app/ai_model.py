@@ -1,7 +1,8 @@
 """Shared helpers for invoking configurable LLM backends.
 
-This module provides a single entry point for chat completions that can talk to
-either the Ark Volces endpoint or Azure OpenAI. Import and call
+This module provides a single entry point for chat completions that talks to
+OpenAI-compatible ``/chat/completions`` endpoints. The supported providers are
+Ark (``ark``) and ZAN (``zan``); both are OpenAI-compatible. Import and call
 ``chat_completion`` (or ``chat_completion_text``) everywhere in the project so
 that switching providers only requires updating ``configure_llm`` or
 environment variables.
@@ -29,20 +30,16 @@ import json
 import logging
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from app.runtime_config import (
   get_ark_chat_completions_endpoint,
   get_runtime_bool,
+  get_runtime_int,
   get_runtime_value,
   get_zan_chat_completions_endpoint,
 )
-
-try:  # Optional dependency for Azure support
-  from openai import AsyncAzureOpenAI
-except ImportError:  # pragma: no cover - Azure SDK not installed
-  AsyncAzureOpenAI = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +49,6 @@ class LLMProvider(str, Enum):
 
   ARK = "ark"
   ZAN = "zan"
-  AZURE = "azure"
-  OLLAMA = "ollama"
 
 
 @dataclass
@@ -62,18 +57,12 @@ class LLMSettings:
 
   provider: LLMProvider
   enable_thinking: bool = False
-  azure_endpoint: Optional[str] = None
-  azure_api_key: Optional[str] = None
-  azure_api_version: Optional[str] = None
-  azure_deployment: Optional[str] = None
   ark_endpoint: str = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
   ark_api_key: Optional[str] = None
   ark_model: Optional[str] = None
   zan_endpoint: Optional[str] = None
   zan_api_key: Optional[str] = None
   zan_model: Optional[str] = None
-  ollama_endpoint: str = "http://100.69.97.8:11434"
-  ollama_model: str = "gpt-oss:20b"
   request_timeout: float = 60.0
 
 
@@ -87,26 +76,42 @@ class ChatCompletionResult:
 
 
 _settings: Optional[LLMSettings] = None
-_azure_client_lock = asyncio.Lock()
-_azure_client: Any = None
+
+# Global concurrency bound for LLM calls. A busy group chat can otherwise fan
+# out into probe + generation + repair + sticker + memory calls without limit.
+_LLM_SEMAPHORE: Optional[asyncio.Semaphore] = None
+_LLM_SEMAPHORE_LIMIT: Optional[int] = None
+_LLM_SEMAPHORE_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _llm_semaphore() -> Optional[asyncio.Semaphore]:
+  """Return the process-wide LLM semaphore for the running event loop.
+
+  Semaphores are loop-affine. Recreate when the limit changes or the caller
+  is on a different loop than the one that created the cached semaphore.
+  """
+  global _LLM_SEMAPHORE, _LLM_SEMAPHORE_LIMIT, _LLM_SEMAPHORE_LOOP
+  limit = get_runtime_int("LLM_MAX_CONCURRENCY", 4)
+  if limit <= 0:
+    return None
+  loop = asyncio.get_running_loop()
+  if _LLM_SEMAPHORE is None or _LLM_SEMAPHORE_LIMIT != limit or _LLM_SEMAPHORE_LOOP is not loop:
+    _LLM_SEMAPHORE = asyncio.Semaphore(limit)
+    _LLM_SEMAPHORE_LIMIT = limit
+    _LLM_SEMAPHORE_LOOP = loop
+  return _LLM_SEMAPHORE
 
 
 def configure_llm(
   *,
   provider: Optional[str | LLMProvider] = None,
   enable_thinking: Optional[bool] = None,
-  azure_endpoint: Optional[str] = None,
-  azure_api_key: Optional[str] = None,
-  azure_api_version: Optional[str] = None,
-  azure_deployment: Optional[str] = None,
   ark_endpoint: Optional[str] = None,
   ark_api_key: Optional[str] = None,
   ark_model: Optional[str] = None,
   zan_endpoint: Optional[str] = None,
   zan_api_key: Optional[str] = None,
   zan_model: Optional[str] = None,
-  ollama_endpoint: Optional[str] = None,
-  ollama_model: Optional[str] = None,
   request_timeout: Optional[float] = None,
 ) -> None:
   """Override LLM configuration at runtime."""
@@ -122,14 +127,6 @@ def configure_llm(
   # When provider is omitted, keep the env-selected provider from
   # _load_settings_from_env() instead of overriding based on credentials.
 
-  if azure_endpoint is not None:
-    settings.azure_endpoint = azure_endpoint
-  if azure_api_key is not None:
-    settings.azure_api_key = azure_api_key
-  if azure_api_version is not None:
-    settings.azure_api_version = azure_api_version
-  if azure_deployment is not None:
-    settings.azure_deployment = azure_deployment
   if ark_endpoint is not None:
     settings.ark_endpoint = ark_endpoint
   if ark_api_key is not None:
@@ -142,10 +139,6 @@ def configure_llm(
     settings.zan_api_key = zan_api_key
   if zan_model is not None:
     settings.zan_model = zan_model
-  if ollama_endpoint is not None:
-    settings.ollama_endpoint = ollama_endpoint
-  if ollama_model is not None:
-    settings.ollama_model = ollama_model
   if request_timeout is not None:
     settings.request_timeout = request_timeout
 
@@ -165,22 +158,17 @@ def _load_settings_from_env() -> LLMSettings:
   provider_env = get_runtime_value("LLM_PROVIDER")
   if provider_env:
     provider = _coerce_provider(provider_env)
-  elif get_runtime_value("OLLAMA_ENDPOINT") or get_runtime_value("OLLAMA_MODEL"):
-    provider = LLMProvider.OLLAMA
   elif get_runtime_value("ARK_API_KEY"):
+    # Prefer Ark when both key sets are present and LLM_PROVIDER is unset.
+    # Auto-selecting Zan would silently retarget existing Ark deployments.
     provider = LLMProvider.ARK
-  elif get_runtime_value("AZURE_OPENAI_API_KEY") and get_runtime_value("AZURE_OPENAI_ENDPOINT"):
-    provider = LLMProvider.AZURE
+  elif get_runtime_value("ZAN_API_KEY"):
+    provider = LLMProvider.ZAN
   else:
     provider = LLMProvider.ARK
 
   settings = LLMSettings(provider=provider)
   settings.enable_thinking = get_runtime_bool("LLM_ENABLE_THINKING", False)
-
-  settings.azure_endpoint = get_runtime_value("AZURE_OPENAI_ENDPOINT")
-  settings.azure_api_key = get_runtime_value("AZURE_OPENAI_API_KEY")
-  settings.azure_api_version = get_runtime_value("AZURE_OPENAI_API_VERSION")
-  settings.azure_deployment = get_runtime_value("AZURE_OPENAI_DEPLOYMENT") or get_runtime_value("AZURE_OPENAI_DEPLOYMENT_NAME")
 
   settings.ark_endpoint = get_ark_chat_completions_endpoint() or settings.ark_endpoint
   settings.ark_api_key = get_runtime_value("ARK_API_KEY") or None
@@ -189,9 +177,6 @@ def _load_settings_from_env() -> LLMSettings:
   settings.zan_endpoint = get_zan_chat_completions_endpoint() or None
   settings.zan_api_key = get_runtime_value("ZAN_API_KEY") or None
   settings.zan_model = get_runtime_value("ZAN_MODEL") or None
-
-  settings.ollama_endpoint = get_runtime_value("OLLAMA_ENDPOINT") or settings.ollama_endpoint
-  settings.ollama_model = get_runtime_value("OLLAMA_MODEL") or settings.ollama_model
 
   timeout_env = get_runtime_value("LLM_REQUEST_TIMEOUT")
   if timeout_env:
@@ -207,35 +192,17 @@ def _coerce_provider(provider: str | LLMProvider) -> LLMProvider:
   if isinstance(provider, LLMProvider):
     return provider
   normalized = (provider or "").strip().lower()
-  if normalized in {"azure_openai", "azure-openai", "azureopenai"}:
-    normalized = LLMProvider.AZURE.value
-  if normalized == LLMProvider.AZURE.value:
-    return LLMProvider.AZURE
-  if normalized == LLMProvider.OLLAMA.value:
-    return LLMProvider.OLLAMA
   if normalized in {LLMProvider.ZAN.value, "openai_compatible", "openai-compatible"}:
     return LLMProvider.ZAN
-  return LLMProvider.ARK
-
-
-async def _get_azure_client(settings: LLMSettings) -> Any:
-  if AsyncAzureOpenAI is None:  # pragma: no cover - azure optional
-    raise RuntimeError("AsyncAzureOpenAI is not available; install openai>=1.35.0")
-
-  global _azure_client
-  if _azure_client is not None:
-    return _azure_client
-
-  async with _azure_client_lock:
-    if _azure_client is None:
-      if not settings.azure_api_key or not settings.azure_endpoint:
-        raise RuntimeError("Azure OpenAI configuration is incomplete.")
-      _azure_client = AsyncAzureOpenAI(
-        api_key=settings.azure_api_key,
-        api_version=settings.azure_api_version or "2024-04-01-preview",
-        azure_endpoint=settings.azure_endpoint,
-      )
-  return _azure_client
+  if normalized == LLMProvider.ARK.value:
+    return LLMProvider.ARK
+  if normalized in {"azure", "azure_openai", "azure-openai", "azureopenai", "ollama"}:
+    raise ValueError(
+      f"LLM provider {normalized!r} is no longer supported; use 'ark' or 'zan'."
+    )
+  raise ValueError(
+    f"Unknown LLM provider {provider!r}; supported providers: ark, zan."
+  )
 
 
 def _clean_dict(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -286,10 +253,12 @@ async def chat_completion(
 
   settings = get_settings()
   active_provider = _coerce_provider(provider or settings.provider)
+  semaphore = _llm_semaphore()
 
-  if active_provider == LLMProvider.ARK:
-    return await _chat_completion_ark(
+  if semaphore is None:
+    return await _chat_completion_openai_compatible(
       settings=settings,
+      provider=active_provider,
       messages=messages,
       model=model,
       response_format=response_format,
@@ -301,9 +270,10 @@ async def chat_completion(
       extra_body=extra_body,
     )
 
-  if active_provider == LLMProvider.ZAN:
-    return await _chat_completion_zan(
+  async with semaphore:
+    return await _chat_completion_openai_compatible(
       settings=settings,
+      provider=active_provider,
       messages=messages,
       model=model,
       response_format=response_format,
@@ -315,104 +285,11 @@ async def chat_completion(
       extra_body=extra_body,
     )
 
-  if active_provider == LLMProvider.OLLAMA:
-    return await _chat_completion_ollama(
-      settings=settings,
-      messages=messages,
-      model=model,
-      response_format=response_format,
-      temperature=temperature,
-      max_tokens=max_tokens,
-      top_p=top_p,
-      extra_body=extra_body,
-    )
 
-  return await _chat_completion_azure(
-    settings=settings,
-    messages=messages,
-    model=model,
-    response_format=response_format,
-    temperature=temperature,
-    max_tokens=max_tokens,
-    top_p=top_p,
-    tools=tools,
-    tool_choice=tool_choice,
-    extra_body=extra_body,
-  )
-
-
-async def _chat_completion_ollama(
+async def _chat_completion_openai_compatible(
   *,
   settings: LLMSettings,
-  messages: List[Dict[str, Any]],
-  model: Optional[str],
-  response_format: Optional[Dict[str, Any]],
-  temperature: Optional[float],
-  max_tokens: Optional[int],
-  top_p: Optional[float],
-  extra_body: Optional[Dict[str, Any]],
-) -> ChatCompletionResult:
-  """Send chat completion to Ollama /api/chat.
-
-  Docs: https://github.com/ollama/ollama/blob/main/docs/api.md
-  """
-
-  if response_format is not None:
-    logger.info(
-      "Ollama provider does not support response_format; dropping %s and relying on prompt instructions instead",
-      response_format,
-    )
-
-  # Ollama expects messages in {role, content}. We accept and forward other keys.
-  ollama_messages: List[Dict[str, Any]] = []
-  for msg in messages:
-    role = msg.get("role")
-    content = msg.get("content")
-    if not role or content is None:
-      continue
-    ollama_messages.append({"role": role, "content": str(content)})
-
-  options: Dict[str, Any] = {}
-  if temperature is not None:
-    options["temperature"] = temperature
-  if top_p is not None:
-    options["top_p"] = top_p
-  if max_tokens is not None:
-    options["num_predict"] = max_tokens
-
-  payload: Dict[str, Any] = {
-    "model": model or settings.ollama_model,
-    "messages": ollama_messages,
-    "stream": False,
-    "options": options or None,
-  }
-
-  if extra_body:
-    payload.update(extra_body)
-
-  cleaned_payload = _clean_dict(payload)
-
-  base = (settings.ollama_endpoint or "").rstrip("/")
-  url = f"{base}/api/chat"
-
-  async with httpx.AsyncClient(timeout=settings.request_timeout) as client:
-    response = await client.post(url, json=cleaned_payload)
-
-  response.raise_for_status()
-  data = response.json()
-
-  content = ""
-  try:
-    content = data.get("message", {}).get("content", "")
-  except AttributeError:
-    content = ""
-
-  return ChatCompletionResult(content=content or "", raw=data, provider=LLMProvider.OLLAMA)
-
-
-async def _chat_completion_ark(
-  *,
-  settings: LLMSettings,
+  provider: LLMProvider,
   messages: List[Dict[str, Any]],
   model: Optional[str],
   response_format: Optional[Dict[str, Any]],
@@ -423,84 +300,39 @@ async def _chat_completion_ark(
   tool_choice: Optional[Any],
   extra_body: Optional[Dict[str, Any]],
 ) -> ChatCompletionResult:
-  if not settings.ark_api_key:
-    raise RuntimeError("ARK_API_KEY is not configured.")
+  """Shared OpenAI-compatible chat completion request for Ark and ZAN."""
 
-  ark_response_format: Optional[Dict[str, Any]] = None
-  if response_format is not None:
-    logger.info(
-      "Ark provider does not support response_format; dropping %s and relying on prompt instructions instead",
-      response_format,
-    )
+  if provider == LLMProvider.ARK:
+    endpoint = settings.ark_endpoint
+    api_key = settings.ark_api_key
+    default_model = settings.ark_model
+    if not api_key:
+      raise RuntimeError("ARK_API_KEY is not configured.")
+    # Ark does not accept response_format on this endpoint; keep relying on
+    # prompt instructions instead of sending an unsupported field.
+    if response_format is not None:
+      logger.info(
+        "Ark provider does not support response_format; dropping %s and relying on prompt instructions instead",
+        response_format,
+      )
+    effective_response_format: Optional[Dict[str, Any]] = None
+  else:
+    endpoint = settings.zan_endpoint
+    api_key = settings.zan_api_key
+    default_model = settings.zan_model
+    if not api_key or not endpoint:
+      raise RuntimeError("ZAN_API_KEY and ZAN_OPENAI_BASE_URL must be configured for provider=zan.")
+    effective_response_format = response_format
 
   payload: Dict[str, Any] = {
-    "model": model or settings.ark_model,
+    "model": model or default_model,
     "messages": messages,
     "temperature": temperature,
     "max_tokens": max_tokens,
     "top_p": top_p,
-    "response_format": ark_response_format,
+    "response_format": effective_response_format,
     "tools": tools,
     "tool_choice": tool_choice,
-    "thinking": {"type": "enabled" if settings.enable_thinking else "disabled"},
-  }
-
-  if extra_body:
-    payload.update(extra_body)
-
-  cleaned_payload = _clean_dict(payload)
-
-  headers = {
-    "Content-Type": "application/json",
-    "Authorization": f"Bearer {settings.ark_api_key}",
-  }
-
-  async with httpx.AsyncClient(timeout=settings.request_timeout) as client:
-    response = await client.post(
-      settings.ark_endpoint,
-      headers=headers,
-      json=cleaned_payload,
-    )
-
-  response.raise_for_status()
-  data = response.json()
-  _log_cache_metadata(LLMProvider.ARK, response, data)
-  content = ""
-  try:
-    content = data["choices"][0]["message"].get("content", "")
-  except (KeyError, IndexError):
-    logger.warning("Ark response missing content: %s", json.dumps(data))
-
-  return ChatCompletionResult(content=content or "", raw=data, provider=LLMProvider.ARK)
-
-
-async def _chat_completion_zan(
-  *,
-  settings: LLMSettings,
-  messages: List[Dict[str, Any]],
-  model: Optional[str],
-  response_format: Optional[Dict[str, Any]],
-  temperature: Optional[float],
-  max_tokens: Optional[int],
-  top_p: Optional[float],
-  tools: Optional[List[Dict[str, Any]]],
-  tool_choice: Optional[Any],
-  extra_body: Optional[Dict[str, Any]],
-) -> ChatCompletionResult:
-  """Send a request to ZAN's OpenAI-compatible chat-completions API."""
-  if not settings.zan_api_key or not settings.zan_endpoint:
-    raise RuntimeError("ZAN_API_KEY and ZAN_OPENAI_BASE_URL must be configured for provider=zan.")
-
-  payload: Dict[str, Any] = {
-    "model": model or settings.zan_model,
-    "messages": messages,
-    "temperature": temperature,
-    "max_tokens": max_tokens,
-    "top_p": top_p,
-    "response_format": response_format,
-    "tools": tools,
-    "tool_choice": tool_choice,
-    # ZAN accepts the Ark-compatible thinking flag used by the configured Luna model.
     "thinking": {"type": "enabled" if settings.enable_thinking else "disabled"},
   }
   if extra_body:
@@ -508,66 +340,46 @@ async def _chat_completion_zan(
 
   headers = {
     "Content-Type": "application/json",
-    "Authorization": f"Bearer {settings.zan_api_key}",
+    "Authorization": f"Bearer {api_key}",
   }
+
   async with httpx.AsyncClient(timeout=settings.request_timeout) as client:
-    response = await client.post(settings.zan_endpoint, headers=headers, json=_clean_dict(payload))
+    response = await client.post(endpoint, headers=headers, json=_clean_dict(payload))
 
   response.raise_for_status()
   data = response.json()
-  _log_cache_metadata(LLMProvider.ZAN, response, data)
+  _log_cache_metadata(provider, response, data)
   content = ""
   try:
     content = data["choices"][0]["message"].get("content", "")
   except (KeyError, IndexError, TypeError):
-    logger.warning("ZAN response missing content: %s", json.dumps(data))
-  return ChatCompletionResult(content=content or "", raw=data, provider=LLMProvider.ZAN)
+    logger.warning("%s response missing content: %s", provider.value.upper(), json.dumps(data))
+
+  return ChatCompletionResult(content=content or "", raw=data, provider=provider)
 
 
-async def _chat_completion_azure(
-  *,
-  settings: LLMSettings,
-  messages: List[Dict[str, Any]],
-  model: Optional[str],
-  response_format: Optional[Dict[str, Any]],
-  temperature: Optional[float],
-  max_tokens: Optional[int],
-  top_p: Optional[float],
-  tools: Optional[List[Dict[str, Any]]],
-  tool_choice: Optional[Any],
-  extra_body: Optional[Dict[str, Any]],
+async def _chat_completion_ark(
+  settings: Optional[LLMSettings] = None,
+  **kwargs: Any,
 ) -> ChatCompletionResult:
-  client = await _get_azure_client(settings)
-
-  request_kwargs = _clean_dict(
-    {
-      "model": model or settings.azure_deployment,
-      "messages": messages,
-      "temperature": temperature,
-      "max_tokens": max_tokens,
-      "top_p": top_p,
-      "response_format": response_format,
-      "tools": tools,
-      "tool_choice": tool_choice,
-    }
+  """Send a chat completion to the Ark endpoint (compat wrapper)."""
+  return await _chat_completion_openai_compatible(
+    settings=settings or get_settings(),
+    provider=LLMProvider.ARK,
+    **kwargs,
   )
 
-  if not request_kwargs.get("model"):
-    raise RuntimeError("Azure deployment name is not configured.")
 
-  if extra_body:
-    request_kwargs.update(extra_body)
-
-  response = await client.chat.completions.create(**request_kwargs)
-  data = response.model_dump()
-
-  content = ""
-  try:
-    content = data["choices"][0]["message"].get("content", "")
-  except (KeyError, IndexError):
-    logger.warning("Azure response missing content: %s", json.dumps(data))
-
-  return ChatCompletionResult(content=content or "", raw=data, provider=LLMProvider.AZURE)
+async def _chat_completion_zan(
+  settings: Optional[LLMSettings] = None,
+  **kwargs: Any,
+) -> ChatCompletionResult:
+  """Send a chat completion to the ZAN endpoint (compat wrapper)."""
+  return await _chat_completion_openai_compatible(
+    settings=settings or get_settings(),
+    provider=LLMProvider.ZAN,
+    **kwargs,
+  )
 
 
 async def chat_completion_text(**kwargs: Any) -> str:
@@ -575,58 +387,6 @@ async def chat_completion_text(**kwargs: Any) -> str:
 
   result = await chat_completion(**kwargs)
   return result.content
-
-
-async def stream_chat_completion(
-  *,
-  messages: List[Dict[str, Any]],
-  model: Optional[str] = None,
-  provider: Optional[str | LLMProvider] = None,
-  response_format: Optional[Dict[str, Any]] = None,
-  temperature: Optional[float] = None,
-  max_tokens: Optional[int] = None,
-  top_p: Optional[float] = None,
-  tools: Optional[List[Dict[str, Any]]] = None,
-  tool_choice: Optional[Any] = None,
-  extra_body: Optional[Dict[str, Any]] = None,
-) -> AsyncIterator[Any]:
-  """Yield streaming events for providers that support it (currently Azure)."""
-
-  settings = get_settings()
-  active_provider = _coerce_provider(provider or settings.provider)
-
-  if active_provider != LLMProvider.AZURE:
-    raise NotImplementedError("Streaming is only supported for the Azure provider.")
-
-  client = await _get_azure_client(settings)
-
-  request_kwargs = _clean_dict(
-    {
-      "model": model or settings.azure_deployment,
-      "messages": messages,
-      "temperature": temperature,
-      "max_tokens": max_tokens,
-      "top_p": top_p,
-      "response_format": response_format,
-      "tools": tools,
-      "tool_choice": tool_choice,
-      "stream": True,
-    }
-  )
-
-  if not request_kwargs.get("model"):
-    raise RuntimeError("Azure deployment name is not configured.")
-
-  if extra_body:
-    request_kwargs.update(extra_body)
-
-  stream = await client.chat.completions.create(**request_kwargs)
-
-  async def _iterator() -> AsyncIterator[Any]:
-    async for event in stream:
-      yield event
-
-  return _iterator()
 
 
 def _build_test_messages(user_prompt: str, system_prompt: str) -> List[Dict[str, Any]]:
@@ -639,11 +399,7 @@ def _build_test_messages(user_prompt: str, system_prompt: str) -> List[Dict[str,
 def _default_model_for_provider(settings: LLMSettings, provider: LLMProvider) -> Optional[str]:
   if provider == LLMProvider.ARK:
     return settings.ark_model
-  if provider == LLMProvider.ZAN:
-    return settings.zan_model
-  if provider == LLMProvider.AZURE:
-    return settings.azure_deployment
-  return settings.ollama_model
+  return settings.zan_model
 
 
 async def _run_diagnostic(args: argparse.Namespace) -> None:

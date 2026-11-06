@@ -175,27 +175,9 @@ def test_guard_fallback_does_not_add_trusted_person_advice_for_non_danger():
     assert reply2message._guard_fallback("false_external_action") == reply2message.CAPABILITY_FALLBACK
 
 
-def test_disabled_thinking_extra_body_is_provider_specific(monkeypatch):
-    monkeypatch.setattr(
-        reply2message,
-        "get_settings",
-        lambda: type("Settings", (), {"provider": reply2message.LLMProvider.AZURE})(),
-    )
-    assert reply2message._disabled_thinking_extra_body() is None
-
-    monkeypatch.setattr(
-        reply2message,
-        "get_settings",
-        lambda: type("Settings", (), {"provider": reply2message.LLMProvider.ZAN})(),
-    )
+def test_disabled_thinking_extra_body_is_always_present():
+    # Both remaining providers (ark, zan) accept the Ark-compatible thinking flag.
     assert reply2message._disabled_thinking_extra_body() == {"thinking": {"type": "disabled"}}
-
-    monkeypatch.setattr(
-        reply2message,
-        "get_settings",
-        lambda: type("Settings", (), {"provider": reply2message.LLMProvider.OLLAMA})(),
-    )
-    assert reply2message._disabled_thinking_extra_body() is None
 
 
 def test_generate_group_reply_thinking_tag_fallback_is_not_crisis(monkeypatch, tmp_path):

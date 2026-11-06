@@ -3,7 +3,47 @@ import datetime as dt
 import json
 import sqlite3
 
+import pytest
+
 from app import database, user_memory
+
+
+def _async_empty_facts(*args, **kwargs):
+    async def _run():
+        return []
+    return _run()
+
+
+def _async_empty_candidates(*args, **kwargs):
+    async def _run():
+        return []
+    return _run()
+
+
+def _async_rows(*args, **kwargs):
+    async def _run():
+        return [
+            database.MessageRow(
+                id=1,
+                chat_id=10,
+                username="User @user",
+                content="hello world",
+                timestamp="2026-01-02 08:00:00",
+            )
+        ]
+    return _run()
+
+
+def _async_noop(*args, **kwargs):
+    async def _run():
+        return None
+    return _run()
+
+
+def _async_noop_count(*args, **kwargs):
+    async def _run():
+        return 0
+    return _run()
 
 
 def test_refresh_user_memory_only_runs_once_per_day(monkeypatch, tmp_path):
@@ -505,3 +545,149 @@ def test_refresh_user_memory_consolidates_pending_candidates_and_archives(monkey
     assert memory_text == "prefers short direct answers"
     assert [fact.fact_text for fact in facts] == ["Prefers short direct answers"]
     assert len(candidates) == 1
+
+
+def test_daily_memory_refresh_quota_bounds_llm_calls(monkeypatch):
+    from app import user_memory
+
+    monkeypatch.setattr(user_memory, "_MEMORY_REFRESH_QUOTA", user_memory._DailyMemoryRefreshQuota())
+    monkeypatch.setattr(user_memory, "_memory_refresh_daily_limit", lambda: 2)
+
+    calls = {"count": 0}
+
+    async def fake_chat_completion_text(*, messages, **kwargs):
+        calls["count"] += 1
+        return '{"memory_text": "summary", "facts": [], "archive_fact_ids": []}'
+
+    async def fake_get_user_memory(telegram_user_key):
+        return database.UserMemoryRow(
+            telegram_user_key=telegram_user_key,
+            latest_display_name="User",
+            memory_text="old summary",
+            last_refreshed_date="2026-01-01",
+        )
+
+    monkeypatch.setattr(user_memory, "chat_completion_text", fake_chat_completion_text)
+    monkeypatch.setattr(user_memory, "get_user_memory", fake_get_user_memory)
+    monkeypatch.setattr(user_memory, "get_user_memory_facts", _async_empty_facts)
+    monkeypatch.setattr(user_memory, "list_user_memory_candidates", _async_empty_candidates)
+    monkeypatch.setattr(user_memory, "get_user_messages_for_memory", _async_rows)
+    monkeypatch.setattr(user_memory, "upsert_user_memory", _async_noop)
+    monkeypatch.setattr(user_memory, "archive_user_memory_facts", _async_noop_count)
+    monkeypatch.setattr(user_memory, "upsert_user_memory_facts", _async_noop)
+    monkeypatch.setattr(user_memory, "mark_user_memory_candidates_status", _async_noop_count)
+
+    today = dt.date(2026, 2, 1)
+
+    for _ in range(3):
+        asyncio.run(
+            user_memory.refresh_user_memory_if_due(
+                telegram_user_key="tg_user:quota",
+                latest_display_name="User",
+                today_utc=today,
+            )
+        )
+
+    assert calls["count"] == 2
+
+    # Forced admin refresh bypasses the daily quota.
+    asyncio.run(
+        user_memory.refresh_user_memory_if_due(
+            telegram_user_key="tg_user:quota",
+            latest_display_name="User",
+            today_utc=today,
+            force=True,
+        )
+    )
+    assert calls["count"] == 3
+
+    # A new day resets the counter.
+    asyncio.run(
+        user_memory.refresh_user_memory_if_due(
+            telegram_user_key="tg_user:quota",
+            latest_display_name="User",
+            today_utc=today + dt.timedelta(days=1),
+        )
+    )
+    assert calls["count"] == 4
+
+
+@pytest.mark.parametrize(("failure_stage", "error_type"), [
+    ("model", TimeoutError),
+    ("empty", None),
+    ("parse", ValueError),
+    ("archive", sqlite3.OperationalError),
+    ("summary", sqlite3.OperationalError),
+    ("facts", sqlite3.OperationalError),
+    ("candidates", sqlite3.OperationalError),
+    ("cancelled", asyncio.CancelledError),
+])
+def test_failed_memory_refresh_does_not_consume_daily_quota(monkeypatch, failure_stage, error_type):
+    from app import user_memory
+
+    monkeypatch.setattr(user_memory, "_MEMORY_REFRESH_QUOTA", user_memory._DailyMemoryRefreshQuota())
+    monkeypatch.setattr(user_memory, "_memory_refresh_daily_limit", lambda: 1)
+
+    calls = {"count": 0, "failed": False}
+
+    def fail_once(stage):
+        if failure_stage == stage and not calls["failed"]:
+            calls["failed"] = True
+            raise error_type(f"{stage} failed")
+
+    async def failing_then_ok(*, messages, **kwargs):
+        calls["count"] += 1
+        fail_once("model")
+        fail_once("cancelled")
+        if failure_stage == "empty" and calls["count"] == 1:
+            return ""
+        return '{"memory_text": "summary", "facts": [], "archive_fact_ids": []}'
+
+    original_parse = user_memory._parse_memory_refresh_payload
+
+    def parse_payload(*args, **kwargs):
+        fail_once("parse")
+        return original_parse(*args, **kwargs)
+
+    def write_at(stage):
+        async def write(*args, **kwargs):
+            fail_once(stage)
+        return write
+
+    async def fake_get_user_memory(telegram_user_key):
+        return database.UserMemoryRow(
+            telegram_user_key=telegram_user_key,
+            latest_display_name="User",
+            memory_text="old summary",
+            last_refreshed_date="2026-01-01",
+        )
+
+    monkeypatch.setattr(user_memory, "chat_completion_text", failing_then_ok)
+    monkeypatch.setattr(user_memory, "get_user_memory", fake_get_user_memory)
+    monkeypatch.setattr(user_memory, "get_user_memory_facts", _async_empty_facts)
+    monkeypatch.setattr(user_memory, "list_user_memory_candidates", _async_empty_candidates)
+    monkeypatch.setattr(user_memory, "get_user_messages_for_memory", _async_rows)
+    monkeypatch.setattr(user_memory, "_parse_memory_refresh_payload", parse_payload)
+    monkeypatch.setattr(user_memory, "upsert_user_memory", write_at("summary"))
+    monkeypatch.setattr(user_memory, "archive_user_memory_facts", write_at("archive"))
+    monkeypatch.setattr(user_memory, "upsert_user_memory_facts", write_at("facts"))
+    monkeypatch.setattr(user_memory, "mark_user_memory_candidates_status", write_at("candidates"))
+
+    today = dt.date(2026, 2, 1)
+    def refresh():
+        return asyncio.run(user_memory.refresh_user_memory_if_due(
+            telegram_user_key="tg_user:quota-fail",
+            latest_display_name="User",
+            today_utc=today,
+        ))
+
+    if error_type is None:
+        assert refresh() == "old summary"
+    else:
+        with pytest.raises(error_type):
+            refresh()
+
+    assert refresh() == "summary"
+    # Only the completed refresh uses the single daily slot.
+    assert refresh() == "old summary"
+    assert calls["count"] == 2

@@ -66,9 +66,9 @@ CAPABILITY_FALLBACK = "小小宫现在不能直接替你执行这个操作，但
 
 
 def _disabled_thinking_extra_body() -> Optional[dict[str, Any]]:
-    if get_settings().provider in {LLMProvider.ZAN, LLMProvider.ARK}:
-        return {"thinking": {"type": "disabled"}}
-    return None
+    # Both supported providers (ark, zan) accept the Ark-compatible thinking
+    # flag; structured JSON calls disable thinking for parse reliability.
+    return {"thinking": {"type": "disabled"}}
 
 
 def _compact_string(value: object, *, max_chars: int = 240) -> str:

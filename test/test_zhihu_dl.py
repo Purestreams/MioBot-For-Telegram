@@ -132,6 +132,53 @@ def test_fmt_does_not_treat_regular_body_links_as_images():
     assert result["content"] == "Read more: https://example.com/article"
 
 
+def test_fmt_prefers_original_token_over_watermarked_image_and_json_variants():
+    watermarked = 'v2-954903cb202300124413cf4c17222d54'
+    original = 'v2-6c6a915346f4010e25e6989964e6d5ca'
+    result = zhihu_dl.fmt({
+        'images': [{'url': f'https://pic1.zhimg.com/{watermarked}_b.jpg'}],
+        'content': (
+            f'<img src="https://pic3.zhimg.com/{watermarked}_1440w.jpg" '
+            f'data-original="https://pic3.zhimg.com/{watermarked}_r.jpg" '
+            f'data-original-token="{original}" '
+            f'data-default-watermark-src="https://pic2.zhimg.com/{watermarked}_hd.jpg" '
+            f'srcset="https://pic1.zhimg.com/{watermarked}_720w.jpg 720w, '
+            f'https://pic2.zhimg.com/{watermarked}_1440w.jpg 1440w">'
+            f'<img src="https://pic3.zhimg.com/{watermarked}_b.jpg" '
+            f'data-original="https://pic3.zhimg.com/{watermarked}_r.jpg">'
+            '<p>caption</p>'
+        ),
+    })
+
+    assert result['image_urls'] == [f'https://pic3.zhimg.com/{original}.jpg']
+    assert result['content'] == 'caption'
+
+
+def test_fmt_deduplicates_cdn_shards_and_sizes_without_merging_different_images():
+    first = 'v2-954903cb202300124413cf4c17222d54'
+    second = 'v2-6c6a915346f4010e25e6989964e6d5ca'
+    result = zhihu_dl.fmt({'content': (
+        f'<img src=https://pic1.zhimg.com/{first}_720w.jpg srcset=" ">'
+        f'<img src="https://pic2.zhimg.com/{second}.gif">'
+        f'<img data-original="https://pic3.zhimg.com/{first}_r.jpg" '
+        f'src="https://pic1.zhimg.com/{first}_1440w.jpg">'
+    )})
+
+    assert result['image_urls'] == [
+        f'https://pic3.zhimg.com/{first}_r.jpg',
+        f'https://pic2.zhimg.com/{second}.gif',
+    ]
+
+
+def test_watermark_only_attributes_are_not_extracted_as_extra_images():
+    result = zhihu_dl.fmt({'content': (
+        '<img src="https://cdn.example.com/photo.jpg" '
+        'data-watermark-src="https://pic1.zhimg.com/v2-954903cb202300124413cf4c17222d54_b.jpg" '
+        'data-private-watermark-src="https://pic1.zhimg.com/v2-6c6a915346f4010e25e6989964e6d5ca_b.jpg">'
+    )})
+    assert result['image_urls'] == ['https://cdn.example.com/photo.jpg']
+
+
 def test_fmt_extracts_srcset_and_poster_but_not_video_or_audio_sources():
     result = zhihu_dl.fmt(
         {

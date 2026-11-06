@@ -1,11 +1,114 @@
 import markdown2
 from playwright.async_api import async_playwright
 import datetime
+import logging
 import os
 from PIL import Image
 import asyncio
 
-async def md_to_image(md_text, theme='cute_anime', output_path='output.png', width=550):
+logger = logging.getLogger(__name__)
+
+# A single shared Chromium instance is reused across renders; launching a
+# fresh browser per /md2jpg command costs ~a second each time.
+_playwright_ref = None
+_browser_ref = None
+_browser_lock = None
+_browser_lock_loop = None
+_browser_users = 0
+_browser_loop = None
+
+
+def _browser_guard():
+    """Return a lock bound to the running loop.
+
+    ``asyncio.Lock`` is loop-affine. Caching one created on a temporary loop
+    (tests, or a rebuilt PTB loop) makes later acquires raise.
+    """
+    global _browser_lock, _browser_lock_loop
+    loop = asyncio.get_running_loop()
+    if _browser_lock is None or _browser_lock_loop is not loop:
+        _browser_lock = asyncio.Lock()
+        _browser_lock_loop = loop
+    return _browser_lock
+
+
+async def _discard_cached_browser_unlocked() -> None:
+    """Drop cached Playwright state. Caller must hold ``_browser_guard``."""
+    global _playwright_ref, _browser_ref, _browser_loop
+    playwright, browser = _playwright_ref, _browser_ref
+    _playwright_ref = None
+    _browser_ref = None
+    _browser_loop = None
+    try:
+        if browser is not None and browser.is_connected():
+            try:
+                await browser.close()
+            except Exception:
+                logger.exception("Failed to close shared Chromium")
+    finally:
+        if playwright is not None:
+            try:
+                await playwright.stop()
+            except Exception:
+                logger.exception("Failed to stop shared Playwright")
+
+
+async def _launch_browser():
+    p = await async_playwright().start()
+    try:
+        browser = await p.chromium.launch()
+    except BaseException:
+        # Until launch succeeds the driver is owned locally. Also release it
+        # if launching is cancelled.
+        try:
+            await p.stop()
+        except Exception:
+            logger.exception("Failed to stop Playwright after Chromium launch failed")
+        raise
+    return p, browser
+
+
+async def _get_browser():
+    """Return the shared (playwright, browser), (re)launching it if needed."""
+    global _playwright_ref, _browser_ref, _browser_users, _browser_loop
+    async with _browser_guard():
+        loop = asyncio.get_running_loop()
+        if _browser_ref is not None and _browser_loop is not loop:
+            raise RuntimeError("Shared Chromium must be used and closed on its owning event loop.")
+        if _browser_ref is not None and _browser_ref.is_connected():
+            _browser_users += 1
+            return _playwright_ref, _browser_ref
+        # Nothing is using a disconnected browser; safe to stop Playwright.
+        await _discard_cached_browser_unlocked()
+        p, browser = await _launch_browser()
+        _playwright_ref = p
+        _browser_ref = browser
+        _browser_users = 1
+        _browser_loop = loop
+        return p, browser
+
+
+async def _release_browser(browser) -> None:
+    """Mark one in-flight render finished and drop a dead browser if idle."""
+    global _browser_users
+    async with _browser_guard():
+        if browser is _browser_ref:
+            _browser_users = max(0, _browser_users - 1)
+        if browser is _browser_ref and _browser_users == 0 and not browser.is_connected():
+            await _discard_cached_browser_unlocked()
+
+
+async def close_shared_browser() -> None:
+    """Best-effort shutdown hook for process exit."""
+    global _browser_users
+    async with _browser_guard():
+        if _browser_loop is not None and _browser_loop is not asyncio.get_running_loop():
+            raise RuntimeError("Shared Chromium must be closed on its owning event loop.")
+        _browser_users = 0
+        await _discard_cached_browser_unlocked()
+
+
+async def md_to_image(md_text, theme='cute_anime', output_path='output.png', width=550, *, reuse_browser=False):
     """
     Converts a Markdown string to an image with a specified theme.
 
@@ -13,6 +116,8 @@ async def md_to_image(md_text, theme='cute_anime', output_path='output.png', wid
     :param theme: The theme to use ('cute_anime' or 'formal_code').
     :param output_path: The path to save the output image.
     :param width: The width of the content area in pixels.
+    :param reuse_browser: Cache Chromium on the running loop. The caller must
+        await close_shared_browser() on that loop before closing it.
     """
     # Get current date
     date_str = datetime.datetime.now().strftime("%Y-%m-%d")
@@ -86,9 +191,11 @@ async def md_to_image(md_text, theme='cute_anime', output_path='output.png', wid
     </html>
     """
 
-    # Use Playwright to render HTML and take a screenshot
-    async with async_playwright() as p:
-        browser = await p.chromium.launch()
+    # Use the shared Playwright/Chromium instance to render HTML and take a
+    # screenshot. A per-render browser launch adds ~1s of startup latency.
+    p, browser = await _get_browser() if reuse_browser else await _launch_browser()
+    page = None
+    try:
         page = await browser.new_page(device_scale_factor=4)
 
         async def _block_network(route):
@@ -98,7 +205,7 @@ async def md_to_image(md_text, theme='cute_anime', output_path='output.png', wid
         # after HTML escaping.  Rendering is intentionally offline.
         await page.route("**/*", _block_network)
         await page.set_content(html_content)
-        
+
         # Set a viewport width. Height will be determined by full_page screenshot.
         viewport_width = width + 80  # width + padding
         await page.set_viewport_size({ "width": viewport_width, "height": 100 }) # Initial height, will be ignored by full_page
@@ -106,13 +213,26 @@ async def md_to_image(md_text, theme='cute_anime', output_path='output.png', wid
         # Screenshot is always PNG, create a temporary path for it
         temp_png_path = output_path + ".png"
         await page.screenshot(path=temp_png_path, full_page=True)
-        await browser.close()
+    finally:
+        if page is not None:
+            try:
+                await page.close()
+            except Exception:
+                pass
+        # Release after the page is closed. A dead browser is only stopped
+        # once no other render still holds a page on it.
+        if reuse_browser:
+            await _release_browser(browser)
+        else:
+            try:
+                await browser.close()
+            finally:
+                await p.stop()
 
-    # Open the PNG and save as JPG
-    img = Image.open(temp_png_path)
-    # Ensure image is in RGB mode for saving as JPEG
-    if img.mode in ('RGBA', 'P'):
-        img = img.convert('RGB')
+    # Load the PNG fully into memory and close the file handle before any
+    # rename/remove: Windows refuses to delete files that are still open.
+    with Image.open(temp_png_path) as src_img:
+        img = src_img.convert('RGB') if src_img.mode in ('RGBA', 'P') else src_img.copy()
     
     # Determine final output path, assuming JPG if no extension
     final_output_path = output_path
@@ -130,7 +250,8 @@ async def md_to_image(md_text, theme='cute_anime', output_path='output.png', wid
         print(f"Image saved and compressed to {final_output_path}")
     else: # It's a png
         # In case the original output_path was already a .png, just rename temp file
-        os.rename(temp_png_path, final_output_path)
+        # os.replace also works when the destination already exists (Windows).
+        os.replace(temp_png_path, final_output_path)
         print(f"Image saved to {final_output_path}")
 
     # Clean up the temporary PNG file if it still exists and is different from final path

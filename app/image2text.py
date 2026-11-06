@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import httpx
-from app.ai_model import LLMProvider, get_settings
+from app.ai_model import LLMProvider, _llm_semaphore, get_settings
 from app.runtime_config import get_ark_responses_endpoint, get_runtime_value
 
 logger = logging.getLogger(__name__)
@@ -262,7 +262,7 @@ async def image_to_text(
             ],
         }
         extract_text = _extract_text_from_chat_payload
-    else:
+    elif settings.provider == LLMProvider.ARK:
         api_key = get_runtime_value("ARK_API_KEY")
         if not api_key:
             logger.warning("ARK_API_KEY is not configured; skipping image-to-text.")
@@ -282,14 +282,25 @@ async def image_to_text(
             ],
         }
         extract_text = _extract_text_from_responses_payload
+    else:
+        logger.warning("Unsupported LLM provider %r for image-to-text; skipping.", settings.provider)
+        return None
 
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
 
-    try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
+    async def _post_vision():
+        async with httpx.AsyncClient(timeout=settings.request_timeout) as client:
             response = await client.post(response_url, headers=headers, json=payload)
             response.raise_for_status()
-            data = response.json()
+            return response.json()
+
+    try:
+        semaphore = _llm_semaphore()
+        if semaphore is None:
+            data = await _post_vision()
+        else:
+            async with semaphore:
+                data = await _post_vision()
         extracted = extract_text(data)
         return extracted or None
     except Exception as e:

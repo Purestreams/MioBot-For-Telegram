@@ -1,9 +1,7 @@
 """Example: Minimal multi-turn, tool-enabled chat loop using the shared LLM helper.
 
-This sample mirrors the original Azure-only demo but now routes all model calls
-through ``app.ai_model`` so that the active provider can be swapped via
-configuration. The behaviour remains identical for Azure, while also working
-with the Ark Volces API if that is the selected backend.
+This sample routes all model calls through ``app.ai_model``. Supported
+providers are Ark and ZAN; both speak OpenAI-compatible chat completions.
 """
 
 from __future__ import annotations
@@ -16,7 +14,6 @@ from app.ai_model import (
     LLMProvider,
     chat_completion,
     get_settings,
-    stream_chat_completion,
 )
 from app.runtime_config import get_runtime_value
 
@@ -85,8 +82,8 @@ TOOLS_SPEC = [
 
 def _default_model(settings=None) -> Optional[str]:
     settings = settings or get_settings()
-    if settings.provider == LLMProvider.AZURE:
-        return settings.azure_deployment
+    if settings.provider == LLMProvider.ZAN:
+        return settings.zan_model
     return settings.ark_model
 
 
@@ -153,35 +150,6 @@ async def run_tool_loop(
             )
 
     return messages
-
-
-async def streaming_example(
-    *,
-    user_message: str,
-    model: Optional[str] = None,
-    provider: Optional[str] = None,
-) -> None:
-    """Demonstrate streaming completions (Azure only)."""
-
-    print("\n--- Streaming Example ---")
-    stream = await stream_chat_completion(
-        messages=[
-            {"role": "system", "content": "You are a concise assistant."},
-            {"role": "user", "content": user_message},
-        ],
-        model=model,
-        provider=provider,
-    )
-
-    collected: List[str] = []
-    async for event in stream:
-        if getattr(event, "choices", None):
-            delta = event.choices[0].delta
-            token = getattr(delta, "content", None)
-            if token:
-                collected.append(token)
-                print(token, end="", flush=True)
-    print("\n--- End of Stream ---\nFull response:", "".join(collected))
 
 
 async def agent_handoff_example(
@@ -260,11 +228,8 @@ async def main() -> None:
         if msg.get("role") in {"assistant", "tool"}:
             print(f"{msg['role']}: {msg.get('content')}")
 
-    if settings.provider == LLMProvider.AZURE:
-        await streaming_example(user_message="Explain recursion in one sentence.", model=model, provider=provider)
-        await agent_handoff_example(model=model, provider=provider)
-    else:
-        print("\nStreaming and handoff examples are skipped for non-Azure providers.")
+    print("\n=== Agent Handoff ===")
+    await agent_handoff_example(model=model, provider=provider)
 
 
 if __name__ == "__main__":

@@ -75,9 +75,15 @@ async def get_embedder(model_name: Optional[str] = None):
             return _embedder
 
         logger.info("Initializing fastembed model: %s", chosen)
-        fastembed = importlib.import_module("fastembed")
-        TextEmbedding = getattr(fastembed, "TextEmbedding")
-        _embedder = TextEmbedding(model_name=chosen)
+
+        def _load_embedder_sync():
+            # Model load (and possibly first-run download) is slow; keep it off
+            # the event loop so incoming updates are not blocked.
+            fastembed = importlib.import_module("fastembed")
+            TextEmbedding = getattr(fastembed, "TextEmbedding")
+            return TextEmbedding(model_name=chosen)
+
+        _embedder = await asyncio.to_thread(_load_embedder_sync)
         _embedder_model_name = chosen
         return _embedder
 
@@ -112,6 +118,37 @@ async def embed_text_with_metadata(
         signature=f"fastembed:{chosen_model}",
     )
     return vector, metadata
+
+
+async def embed_texts_with_metadata(
+    texts: list[str],
+    *,
+    model_name: Optional[str] = None,
+) -> tuple[list[np.ndarray], EmbeddingMetadata]:
+    """Embed a batch of texts in one model pass and return per-text metadata."""
+    if not texts:
+        return [], EmbeddingMetadata(backend="fastembed", model=model_name or _DEFAULT_EMBED_MODEL, dim=0, signature="fastembed:none")
+
+    embedder = await get_embedder(model_name=model_name)
+    chosen_model = model_name or _DEFAULT_EMBED_MODEL
+
+    def _embed_batch_sync() -> list[np.ndarray]:
+        vectors = [np.asarray(vec, dtype=np.float32) for vec in embedder.embed(texts)]
+        return vectors
+
+    vectors = await asyncio.to_thread(_embed_batch_sync)
+    if len(vectors) != len(texts):
+        raise RuntimeError(
+            f"fastembed returned {len(vectors)} vectors for {len(texts)} inputs"
+        )
+    dim = int(vectors[0].shape[0]) if vectors else 0
+    metadata = EmbeddingMetadata(
+        backend="fastembed",
+        model=chosen_model,
+        dim=dim,
+        signature=f"fastembed:{chosen_model}",
+    )
+    return vectors, metadata
 
 
 async def get_runtime_embedding_metadata(*, model_name: Optional[str] = None) -> EmbeddingMetadata:

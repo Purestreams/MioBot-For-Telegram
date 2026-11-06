@@ -25,9 +25,10 @@ import socket
 import sys
 import time
 from datetime import datetime, timezone, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 import urllib.error, http.cookiejar
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 import requests
 
@@ -97,11 +98,18 @@ _IMAGE_UNQUOTED_ATTRIBUTE_URL = re.compile(
 )
 _CSS_IMAGE_URL = re.compile(r'(?i)url\(\s*["\']?((?:https?:)?//[^)\s"\']+)["\']?\s*\)')
 _META_TAG = re.compile(r'(?is)<meta\b[^>]*>')
-_MEDIA_TAG = re.compile(r'(?is)<(img|picture|source|video|audio)\b[^>]*>')
-_SRCSET_ATTRIBUTE = re.compile(r'(?i)\bsrcset\s*=\s*["\']([^"\']+)["\']')
 _HTML_ATTRIBUTE = re.compile(r'(?i)([\w:-]+)\s*=\s*["\']([^"\']*)["\']')
 _IMAGE_EXTENSION = re.compile(r'(?i)\.(?:jpe?g|png|gif|webp|bmp|avif|heic)(?:[?#&]|$)')
 _IMAGE_HOST = re.compile(r'(?i)(?:^|\.)zhimg\.com$')
+_ZHIHU_IMAGE_PATH = re.compile(
+    r'(?i)/(?P<token>(?:v2-)?[0-9a-f]{32})(?:_(?P<variant>[^/.]+))?'
+    r'\.(?P<extension>jpe?g|png|gif|webp|bmp|avif|heic)$'
+)
+_IMAGE_SOURCE_ATTRIBUTES = {
+    'src', 'data-src', 'data-original', 'data-original-src', 'data-actualsrc',
+    'data-url', 'image-url', 'image_url', 'thumbnail', 'thumbnail_url',
+    'original', 'original_url',
+}
 _IMAGE_MIME_EXTENSION = {
     'image/jpeg': '.jpg',
     'image/png': '.png',
@@ -317,15 +325,78 @@ def _append_image_url(urls, seen, value, *, allow_generic=False):
     urls.append(normalized)
 
 
-def _extract_image_urls_from_text(value, *, allow_generic=False):
+def _zhihu_image_identity(url):
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    match = _ZHIHU_IMAGE_PATH.search(parsed.path)
+    if _IMAGE_HOST.search(parsed.hostname or '') and match:
+        return match.group('token').lower()
+    return None
+
+
+def _image_variant_rank(url):
+    match = _ZHIHU_IMAGE_PATH.search(urlsplit(url).path)
+    if not match:
+        return (0, 0, 0)
+    variant = (match.group('variant') or '').lower()
+    width = re.fullmatch(r'(\d+)w', variant)
+    return (
+        match.group('extension').lower() == 'gif',
+        4 if not variant else 3 if variant == 'r' else 2 if width else 1,
+        int(width.group(1)) if width else 0,
+    )
+
+
+def _select_image_versions(urls, aliases=None):
+    selected = {}
+    order = []
+    aliases = aliases or {}
+    for url in urls:
+        identity = _zhihu_image_identity(url)
+        preferred = aliases.get(identity) or aliases.get(url.casefold())
+        if preferred and (
+            (_zhihu_image_identity(preferred) or preferred.casefold()) != (identity or url.casefold())
+            or _image_variant_rank(preferred) >= _image_variant_rank(url)
+        ):
+            url = preferred
+        key = _zhihu_image_identity(url) or url.casefold()
+        previous = selected.get(key)
+        if previous is None:
+            order.append(key)
+            selected[key] = url
+        elif _image_variant_rank(url) > _image_variant_rank(previous):
+            selected[key] = url
+    return [selected[key] for key in order]
+
+
+class _ImageTagParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tags = []
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {'img', 'picture', 'source', 'video', 'audio', 'meta'}:
+            self.tags.append((tag, dict(attrs)))
+
+    def handle_data(self, data):
+        self.text.append(data)
+
+
+def _extract_image_urls_from_text(value, *, allow_generic=False, aliases=None):
     """Extract image URLs from rich HTML and Zhihu's plain image-link format."""
     urls = []
     seen = set()
     text = str(value or '')
+    aliases = {} if aliases is None else aliases
+    parser = _ImageTagParser()
+    parser.feed(text)
 
-    # Generic ``src`` is only considered an image inside an image-capable tag;
-    # otherwise <video src=...> and <audio src=...> can be misclassified.
-    attribute_text = re.sub(r'(?is)<(?:video|audio)\b[^>]*>', '', text)
+    # Parse complete tags separately so watermark-specific attributes and
+    # srcset alternatives cannot leak back through the generic URL scan.
+    attribute_text = ' '.join(parser.text)
     for attribute_name, candidate in _IMAGE_ATTRIBUTE_URL.findall(attribute_text):
         _append_image_url(
             urls,
@@ -340,43 +411,64 @@ def _extract_image_urls_from_text(value, *, allow_generic=False):
             candidate,
             allow_generic=attribute_name.lower() != 'src',
         )
-    for tag_match in _MEDIA_TAG.finditer(text):
-        tag_name = tag_match.group(1).lower()
-        tag = tag_match.group(0)
-        if tag_name in {'video', 'audio'}:
-            for poster in re.findall(r'(?i)\bposter\s*=\s*["\']([^"\']+)["\']', tag):
-                _append_image_url(urls, seen, poster, allow_generic=True)
+    for tag_name, source_attributes in parser.tags:
+        if tag_name == 'meta':
+            image_name = source_attributes.get('property') or source_attributes.get('name') or ''
+            if image_name.lower() in {'og:image', 'og:image:url', 'twitter:image', 'twitter:image:src', 'image'}:
+                _append_image_url(urls, seen, source_attributes.get('content'), allow_generic=True)
             continue
-        source_attributes = {
-            key.lower(): value for key, value in _HTML_ATTRIBUTE.findall(tag)
-        }
-        source_type = source_attributes.get('type', '')
+        if tag_name in {'video', 'audio'}:
+            _append_image_url(urls, seen, source_attributes.get('poster'), allow_generic=True)
+            continue
+        source_type = source_attributes.get('type') or ''
         if tag_name == 'source' and source_type.lower().startswith(('video/', 'audio/')):
             continue
-        for _attribute_name, candidate in _IMAGE_ATTRIBUTE_URL.findall(tag):
+        candidates = [
+            _normalize_image_url(candidate)
+            for name, candidate in source_attributes.items()
+            if name in _IMAGE_SOURCE_ATTRIBUTES and _normalize_image_url(candidate)
+        ]
+        for candidate in (source_attributes.get('srcset') or '').split(','):
+            parts = candidate.strip().split(None, 1)
+            if parts:
+                normalized = _normalize_image_url(parts[0])
+                if normalized:
+                    candidates.append(normalized)
+
+        original = _normalize_image_url(source_attributes.get('data-original') or source_attributes.get('data-original-src'))
+        token = source_attributes.get('data-original-token') or source_attributes.get('dataoriginaltoken') or ''
+        cdn_url = next((url for url in [original, *candidates] if url and _zhihu_image_identity(url)), None)
+        if cdn_url and re.fullmatch(r'(?:v2-)?[0-9a-fA-F]{32}', token):
+            parsed = urlsplit(cdn_url)
+            extension = _ZHIHU_IMAGE_PATH.search(parsed.path).group('extension')
+            original = urlunsplit((parsed.scheme, parsed.netloc, f'/{token}.{extension}', '', ''))
+        if original and _zhihu_image_identity(original):
+            # Alias both the watermark token and the original token. Selection
+            # may see either identity first (JSON images vs HTML), and a
+            # watermark-only key would keep the watermarked URL.
+            alias_keys = {_zhihu_image_identity(original)}
+            alias_keys.update(
+                identity for identity in (_zhihu_image_identity(candidate) for candidate in candidates) if identity
+            )
+            for identity in alias_keys:
+                current = aliases.get(identity)
+                if current is None or _image_variant_rank(original) >= _image_variant_rank(current):
+                    aliases[identity] = original
+            candidates = [original]
+        for candidate in candidates:
             _append_image_url(urls, seen, candidate, allow_generic=True)
-        for _attribute_name, candidate in _IMAGE_UNQUOTED_ATTRIBUTE_URL.findall(tag):
-            _append_image_url(urls, seen, candidate, allow_generic=True)
-        for srcset in _SRCSET_ATTRIBUTE.findall(tag):
-            for candidate in srcset.split(','):
-                image_candidate = candidate.strip().split(None, 1)[0]
-                _append_image_url(urls, seen, image_candidate, allow_generic=True)
     for candidate in _CSS_IMAGE_URL.findall(text):
         _append_image_url(urls, seen, candidate, allow_generic=True)
-    for tag in _META_TAG.findall(text):
-        attributes = {key.lower(): value for key, value in _HTML_ATTRIBUTE.findall(tag)}
-        image_name = attributes.get('property') or attributes.get('name') or ''
-        if image_name.lower() in {'og:image', 'og:image:url', 'twitter:image', 'twitter:image:src', 'image'}:
-            _append_image_url(urls, seen, attributes.get('content'), allow_generic=True)
-    for candidate in _IMAGE_URL_TOKEN.findall(text):
+    for candidate in _IMAGE_URL_TOKEN.findall(attribute_text):
         _append_image_url(urls, seen, candidate, allow_generic=allow_generic)
-    return urls
+    return _select_image_versions(urls, aliases)
 
 
 def extract_image_urls(data):
     """Return embedded image URLs from any supported Zhihu payload shape."""
     urls = []
     seen = set()
+    aliases = {}
     media_key_markers = (
         'content', 'body', 'html', 'detail', 'description', 'text', 'image',
         'photo', 'picture', 'thumbnail', 'cover', 'media', 'src',
@@ -405,11 +497,11 @@ def extract_image_urls(data):
             marker in key_hint
             for marker in ('image', 'photo', 'picture', 'thumbnail', 'cover', 'media', 'src')
         )
-        for candidate in _extract_image_urls_from_text(value, allow_generic=allow_generic):
+        for candidate in _extract_image_urls_from_text(value, allow_generic=allow_generic, aliases=aliases):
             _append_image_url(urls, seen, candidate, allow_generic=True)
 
     visit(data, media_context=isinstance(data, str))
-    return urls
+    return _select_image_versions(urls, aliases)
 
 
 def strip_html(text, image_urls=None):
@@ -694,7 +786,7 @@ def download_image_media(image_urls):
         if normalized and normalized.casefold() not in seen:
             seen.add(normalized.casefold())
             urls.append(normalized)
-    urls = urls[:MAX_ZHIHU_IMAGES]
+    urls = _select_image_versions(urls)[:MAX_ZHIHU_IMAGES]
     if not urls:
         return []
 

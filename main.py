@@ -8,6 +8,7 @@ import logging
 import multiprocessing
 import os
 import re
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -23,7 +24,6 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 # private imports
 from app.runtime_config import (
     bootstrap_runtime_environment,
-    get_ark_chat_completions_endpoint,
     get_runtime_bool,
     get_runtime_int,
     get_runtime_value,
@@ -32,7 +32,7 @@ from app.runtime_config import (
 # Load config/runtime env before importing modules that read env at import time.
 bootstrap_runtime_environment()
 
-from app.md2jpg import md_to_image
+from app.md2jpg import close_shared_browser, md_to_image
 from app.text2md import plain_text_to_markdown
 from app.twitter_downloader import (
     TwitterDownloader,
@@ -46,6 +46,7 @@ from app.zhihu_dl import parse_link as parse_zhihu_link
 from app.youtube_dl import (
     download_video_to_file,
     compress_video_if_needed,
+    get_video_send_metadata,
     resolve_caption_url,
 )
 from app.reply2message import (
@@ -113,6 +114,7 @@ from app.main_helpers import (
     _build_output_path,
     _remove_file_if_exists,
     _delete_message_if_exists,
+    _safe_edit_message_text,
     _extract_video_url,
     _is_reply_to_this_bot,
     _classify_group_reply_trigger,
@@ -133,39 +135,31 @@ from app.main_helpers import (
     extract_supported_links_from_message,
 )
 
-AZURE_OPENAI_ENDPOINT = get_runtime_value("AZURE_OPENAI_ENDPOINT")
-AZURE_OPENAI_API_KEY = get_runtime_value("AZURE_OPENAI_API_KEY")
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
 TELEGRAM_BOT_USERNAME = get_runtime_value("TELEGRAM_BOT_USERNAME")
 TELEGRAM_BOT_KEY = get_runtime_value("TELEGRAM_BOT_KEY")
-ARK_ENDPOINT = get_ark_chat_completions_endpoint()
-ARK_API_KEY = get_runtime_value("ARK_API_KEY")
-
-AZURE_OPENAI_API_VERSION = get_runtime_value("AZURE_OPENAI_API_VERSION")
-
-# Models: Phi-4-mini-instruct, Phi-4 or gpt-4.1-nano
-AZURE_OPENAI_DEPLOYMENT_NAME = get_runtime_value("AZURE_OPENAI_DEPLOYMENT_NAME")
-
 ARK_API_KEY = get_runtime_value("ARK_API_KEY")
 ARK_MODEL = get_runtime_value("ARK_MODEL")
 LLM_PROVIDER = get_runtime_value("LLM_PROVIDER")
 if LLM_PROVIDER:
     normalized_provider = LLM_PROVIDER.strip().lower()
-    if normalized_provider in {"azure_openai", "azure-openai", "azureopenai"}:
-        LLM_PROVIDER = "azure"
-    else:
-        LLM_PROVIDER = normalized_provider
+    if normalized_provider in {"azure", "azure_openai", "azure-openai", "azureopenai", "ollama"}:
+        raise RuntimeError(
+            f"LLM_PROVIDER={normalized_provider!r} is no longer supported; use 'ark' or 'zan'."
+        )
+    LLM_PROVIDER = normalized_provider
 
 
-def _warn_missing_runtime_env(provider: str) -> None:
+def _warn_missing_runtime_env(provider: Optional[str]) -> None:
     required = ["TELEGRAM_BOT_KEY"]
-    if provider == "azure":
-        required += ["AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_DEPLOYMENT_NAME"]
-    elif provider == "ark":
+    if provider == "ark":
         required += ["ARK_API_KEY", "ARK_API_ENDPOINT", "ARK_MODEL"]
     elif provider in {"zan", "openai_compatible", "openai-compatible"}:
         required += ["ZAN_OPENAI_BASE_URL", "ZAN_API_KEY", "ZAN_MODEL"]
-    elif provider == "ollama":
-        required += ["OLLAMA_ENDPOINT", "OLLAMA_MODEL"]
 
     missing = [name for name in required if not get_runtime_value(name)]
     if missing:
@@ -179,18 +173,10 @@ _warn_missing_runtime_env(LLM_PROVIDER or "ark")
 
 configure_llm(
     provider=LLM_PROVIDER,
-    azure_endpoint=AZURE_OPENAI_ENDPOINT,
-    azure_api_key=AZURE_OPENAI_API_KEY,
-    azure_api_version=AZURE_OPENAI_API_VERSION,
-    azure_deployment=AZURE_OPENAI_DEPLOYMENT_NAME,
     ark_api_key=ARK_API_KEY,
     ark_model=ARK_MODEL,
 )
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
-)
-logger = logging.getLogger(__name__)
 TELEGRAM_CAPTION_LIMIT = 1024
 TELEGRAM_TEXT_LIMIT = 4096
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
@@ -250,11 +236,7 @@ def _sticker_ratio_allows(chat_id: int) -> bool:
 def _active_group_reply_model() -> str:
     if LLM_PROVIDER == "zan":
         return get_runtime_value("ZAN_MODEL")
-    if LLM_PROVIDER == "ark":
-        return get_runtime_value("ARK_MODEL")
-    if LLM_PROVIDER == "ollama":
-        return get_runtime_value("OLLAMA_MODEL")
-    return get_runtime_value("AZURE_OPENAI_DEPLOYMENT_NAME")
+    return get_runtime_value("ARK_MODEL")
 
 
 def _log_group_reply_metric(
@@ -1521,7 +1503,7 @@ async def _render_and_send_image_from_markdown(
     if not update.message or not update.effective_chat:
         return
 
-    await md_to_image(md_text=markdown_input, output_path=output_file_path, theme='formal_code')
+    await md_to_image(md_text=markdown_input, output_path=output_file_path, theme='formal_code', reuse_browser=True)
     with open(output_file_path, 'rb') as photo:
         await context.bot.send_document(
             chat_id=update.effective_chat.id,
@@ -1549,7 +1531,7 @@ async def _handle_md2jpg_request(
         await _render_and_send_image_from_markdown(update, context, markdown_input, output_file_path)
         await _delete_message_if_exists(status_message)
     except Exception as e:
-        logger.error(f"Error during image generation or sending: {e}")
+        logger.exception("Error during image generation or sending: %s", e)
         await update.message.reply_text("Sorry, I encountered an error while creating your image.")
         await _delete_message_if_exists(status_message)
     finally:
@@ -1573,11 +1555,11 @@ async def _handle_text2jpg_request(
     try:
         status_message = await update.message.reply_text("Converting your text to markdown, please wait a moment...")
         generated_markdown = await plain_text_to_markdown(plain_text_input)
-        await status_message.edit_text("Generating your image from markdown, please wait a moment...")
+        await _safe_edit_message_text(status_message, "Generating your image from markdown, please wait a moment...")
         await _render_and_send_image_from_markdown(update, context, generated_markdown, output_file_path)
         await _delete_message_if_exists(status_message)
     except Exception as e:
-        logger.error(f"Error during image generation or sending: {e}")
+        logger.exception("Error during image generation or sending: %s", e)
         await update.message.reply_text("Sorry, I encountered an error while creating your image.")
         await _delete_message_if_exists(status_message)
     finally:
@@ -1824,12 +1806,12 @@ async def handle_text_or_markdown_document(update: Update, context: ContextTypes
             else:
                 generated_markdown = file_content
 
-            await status_message.edit_text("Generating your image from markdown, please wait a moment...")
+            await _safe_edit_message_text(status_message, "Generating your image from markdown, please wait a moment...")
 
             await _render_and_send_image_from_markdown(update, context, generated_markdown, output_file_path)
             await _delete_message_if_exists(status_message)
         except Exception as e:
-            logger.error(f"Error during image generation or sending: {e}")
+            logger.exception("Error during image generation or sending: %s", e)
             await update.message.reply_text("Sorry, I encountered an error while creating your image.")
             await _delete_message_if_exists(status_message)
     except Exception as exc:
@@ -2058,20 +2040,23 @@ async def _handle_group_ai_reply_pipeline(
         ai_reply = "小小宫还在听着，你想说什么就说吧。"
         support_level = "emotional"
 
-    if support_level == "explicit_current_danger" and telegram_user_key:
-        if support_state is None:
-            _prune_expired_support_states()
-            _SUPPORT_STATES[(chat_id, telegram_user_key)] = _SupportState(
-                expires_at=time.monotonic() + SUPPORT_STATE_TTL_SECONDS,
-                followups_remaining=1,
-            )
-        else:
+    # Apply support-state transitions only after the reply actually goes out;
+    # a failed send must not consume a distressed user's remaining follow-ups.
+    def _apply_support_state_after_send() -> None:
+        if support_level == "explicit_current_danger" and telegram_user_key:
+            if support_state is None:
+                _prune_expired_support_states()
+                _SUPPORT_STATES[(chat_id, telegram_user_key)] = _SupportState(
+                    expires_at=time.monotonic() + SUPPORT_STATE_TTL_SECONDS,
+                    followups_remaining=1,
+                )
+            else:
+                support_state.followups_remaining = max(0, support_state.followups_remaining - 1)
+                support_state.expires_at = time.monotonic() + SUPPORT_STATE_TTL_SECONDS
+        elif support_state and support_level == "emotional":
             support_state.followups_remaining = max(0, support_state.followups_remaining - 1)
-            support_state.expires_at = time.monotonic() + SUPPORT_STATE_TTL_SECONDS
-    elif support_state and support_level == "emotional":
-        support_state.followups_remaining = max(0, support_state.followups_remaining - 1)
-    elif support_state:
-        _clear_support_state(chat_id, telegram_user_key)
+        elif support_state:
+            _clear_support_state(chat_id, telegram_user_key)
 
     if ai_reply:
         try:
@@ -2094,6 +2079,7 @@ async def _handle_group_ai_reply_pipeline(
                         selected=selected_sticker,
                     )
                     if sent_sticker:
+                        _apply_support_state_after_send()
                         _record_reply_event(chat_id, used_sticker=True)
                         if context is not None and not is_directly_addressed:
                             _AMBIENT_LAST_REPLY_AT[chat_id] = time.monotonic()
@@ -2110,6 +2096,7 @@ async def _handle_group_ai_reply_pipeline(
                         return
 
             sent_message = await update.message.reply_text(ai_reply)
+            _apply_support_state_after_send()
             await add_message(
                 chat_id=chat_id,
                 username=BOT_HISTORY_USERNAME,
@@ -2142,7 +2129,7 @@ async def _handle_group_ai_reply_pipeline(
                 sticker_sent=sent_sticker,
             )
         except Exception as e:
-            logger.error(f"Error sending AI reply: {e}")
+            logger.exception("Error sending AI reply: %s", e)
             _log_group_reply_metric(
                 started_at=metric_started_at,
                 trigger_type=trigger_type,
@@ -2289,8 +2276,9 @@ async def _process_video_link_request(
 
         file_to_send_path = await compress_video_if_needed(output_file_path)
         cleanup_paths.add(file_to_send_path)
+        video_metadata = await get_video_send_metadata(file_to_send_path)
 
-        await status_message.edit_text("Download completed successfully. Sending the video...")
+        await _safe_edit_message_text(status_message, "Download completed successfully. Sending the video...")
         caption_url = await resolve_caption_url(video_url)
         video_caption = _truncate_caption_text(
             f'{video_title}\n<a href="{caption_url}">original link</a>\nRequested by: {sender_display}'
@@ -2304,6 +2292,7 @@ async def _process_video_link_request(
                 caption=video_caption,
                 parse_mode=ParseMode.HTML,
                 supports_streaming=True,
+                **video_metadata,
             )
 
         await _delete_message_if_exists(status_message)
@@ -2480,7 +2469,7 @@ async def handle_photo_for_group_ai_reply(update: Update, context: ContextTypes.
             context=context,
         )
     except Exception as e:
-        logger.error(f"Error handling group image message: {e}")
+        logger.exception("Error handling group image message: %s", e)
     finally:
         _remove_file_if_exists(photo_path)
 
@@ -2546,7 +2535,7 @@ async def handle_crypto_command(update: Update, context: ContextTypes.DEFAULT_TY
 
         await update.message.reply_text(full_message, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
     except Exception as e:
-        logger.error(f"Error fetching crypto prices: {e}")
+        logger.exception("Error fetching crypto prices: %s", e)
         await update.message.reply_text("Sorry, I encountered an error while fetching crypto prices.")
 
 
@@ -2556,14 +2545,22 @@ async def handle_medjpg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     logger.info(f"Received text for MED rendering: {update.message.text if update.message else 'No message text'}")
     message_text = update.message.text
+    # Strip the /med2jpg command token (with optional @botname suffix) so the
+    # LLM only sees the actual request, matching /md2jpg and /text2jpg behavior.
+    med_payload = re.sub(r"^/med2jpg(?:@\w+)?\s*", "", message_text, flags=re.IGNORECASE).strip()
     output_file_path = _build_output_path("med", update.message.message_id)
+    processing_message = None
     status_message = None
     try:
-        await update.message.reply_text("Processing your MED image request...")
-        json_prompt = await generate_med(message_text)
+        processing_message = await update.message.reply_text("Processing your MED image request...")
+        json_prompt = await generate_med(med_payload)
         if not json_prompt:
             raise ValueError("The model returned an empty MED JSON payload.")
 
+        # The "Processing..." notice has served its purpose; replace it with the
+        # generation notice so status lines do not accumulate in the chat.
+        await _delete_message_if_exists(processing_message)
+        processing_message = None
         status_message = await update.message.reply_text("Generating your MED image, please wait a moment...")
 
         # Convert the generated prescription data straight to JPG
@@ -2585,6 +2582,7 @@ async def handle_medjpg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         logger.exception("Error during MED image generation or sending: %s", e)
         await update.message.reply_text(_build_med_error_message(e))
         await _delete_message_if_exists(status_message)
+        await _delete_message_if_exists(processing_message)
     finally:
         _remove_file_if_exists(output_file_path)
 
@@ -2674,15 +2672,100 @@ def _stop_webadmin_process(process: Optional[multiprocessing.Process]) -> None:
             process.join(timeout=1)
 
 
+# Backoff ladder for webadmin restarts; a child that lives longer than
+# _WEBADMIN_STABLE_SECONDS resets the ladder.
+_WEBADMIN_RESTART_DELAYS = (1.0, 2.0, 5.0, 10.0, 30.0)
+_WEBADMIN_STABLE_SECONDS = 60.0
+
+
+def _supervise_webadmin_process(stop_event: threading.Event) -> None:
+    """Keep the webadmin child alive until shutdown is requested.
+
+    Runs in a daemon thread. The child is re-launched with capped exponential
+    backoff after abnormal exits; a clean exit (code 0) or shutdown request
+    stops the loop.
+    """
+    process: Optional[multiprocessing.Process] = None
+    restart_count = 0
+    try:
+        while not stop_event.is_set():
+            try:
+                process = _start_webadmin_process()
+            except Exception:
+                logger.exception("Failed to start webadmin process")
+                process = None
+
+            if process is None:
+                restart_count += 1
+                if restart_count >= len(_WEBADMIN_RESTART_DELAYS):
+                    logger.error("Webadmin process failed to start %d times; giving up.", restart_count)
+                    return
+                stop_event.wait(_WEBADMIN_RESTART_DELAYS[min(restart_count - 1, len(_WEBADMIN_RESTART_DELAYS) - 1)])
+                continue
+
+            started_at = time.monotonic()
+            while not stop_event.wait(timeout=1.0):
+                if not process.is_alive():
+                    break
+
+            if stop_event.is_set():
+                break
+
+            exitcode = getattr(process, "exitcode", None)
+            lived_seconds = time.monotonic() - started_at
+            _stop_webadmin_process(process)
+            process = None
+
+            if exitcode == 0:
+                logger.info("Webadmin process exited cleanly; not restarting.")
+                return
+            if lived_seconds >= _WEBADMIN_STABLE_SECONDS:
+                restart_count = 0
+
+            restart_count += 1
+            if restart_count >= len(_WEBADMIN_RESTART_DELAYS):
+                logger.error("Webadmin process kept crashing; giving up after %d restarts.", restart_count)
+                return
+            delay = _WEBADMIN_RESTART_DELAYS[min(restart_count - 1, len(_WEBADMIN_RESTART_DELAYS) - 1)]
+            logger.warning(
+                "Webadmin process exited with code=%s after %.1fs; restarting in %.1fs (%d/%d).",
+                exitcode, lived_seconds, delay, restart_count, len(_WEBADMIN_RESTART_DELAYS),
+            )
+            stop_event.wait(delay)
+    finally:
+        if process is not None:
+            _stop_webadmin_process(process)
+
+
+async def _shutdown_shared_browser(_application: Application) -> None:
+    """Close Playwright on the polling loop before PTB closes that loop."""
+    try:
+        await close_shared_browser()
+    except Exception:
+        logger.exception("Failed to close shared Chromium during shutdown")
+
+
 def main() -> None:
     """Start the bot."""
 
+    # Configuration failures must reach the caller before background process
+    # supervision turns them into retries and lets polling start anyway.
+    validate_webadmin_security_configuration()
     asyncio.run(ensure_fastembed_ready())
 
     # Initialize the database
     init_db()
 
-    webadmin_process = _start_webadmin_process()
+    # Supervise the webadmin child process from a daemon thread so a crashed
+    # webadmin server is restarted instead of silently staying down.
+    webadmin_stop_event = threading.Event()
+    webadmin_thread = threading.Thread(
+        target=_supervise_webadmin_process,
+        args=(webadmin_stop_event,),
+        name="miobot-webadmin-supervisor",
+        daemon=True,
+    )
+    webadmin_thread.start()
 
     try:
         # Create the Application and pass it your bot's token.
@@ -2692,6 +2775,7 @@ def main() -> None:
             .read_timeout(30)
             .write_timeout(30)
             .post_init(prepare_embedding_index)
+            .post_shutdown(_shutdown_shared_browser)
             .build()
         )
 
@@ -2701,7 +2785,10 @@ def main() -> None:
         # Run the bot until the user presses Ctrl-C
         application.run_polling()
     finally:
-        _stop_webadmin_process(webadmin_process)
+        webadmin_stop_event.set()
+        webadmin_thread.join(timeout=15)
+        if webadmin_thread.is_alive():
+            logger.warning("Webadmin supervisor thread did not stop within timeout")
 
 
 if __name__ == "__main__":

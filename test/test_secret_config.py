@@ -49,6 +49,40 @@ def test_set_environment_reads_from_config_runtime_env(monkeypatch):
         assert os.getenv("ARK_API_KEY") == "ark-key"
 
 
+def test_runtime_local_env_overrides_runtime_env(monkeypatch):
+    """runtime.local.env must win over runtime.env (first-value-wins order)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = Path(tmpdir)
+        (cfg / "runtime.env").write_text(
+            "TELEGRAM_BOT_KEY=from-base\n"
+            "TELEGRAM_BOT_USERNAME=base-user\n"
+            "ONLY_IN_BASE=base\n",
+            encoding="utf-8",
+        )
+        (cfg / "runtime.local.env").write_text(
+            "TELEGRAM_BOT_KEY=from-local\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(runtime_config, "CONFIG_DIR", cfg)
+        monkeypatch.setattr(
+            runtime_config,
+            "ENV_FILES",
+            (cfg / "runtime.local.env", cfg / "runtime.env"),
+        )
+
+        for var in ("TELEGRAM_BOT_KEY", "TELEGRAM_BOT_USERNAME", "ONLY_IN_BASE"):
+            monkeypatch.delenv(var, raising=False)
+
+        runtime_config.bootstrap_runtime_environment(force=True)
+
+        # Overridden by the local file...
+        assert os.getenv("TELEGRAM_BOT_KEY") == "from-local"
+        # ...while keys absent from the local file still fall through to base.
+        assert os.getenv("TELEGRAM_BOT_USERNAME") == "base-user"
+        assert os.getenv("ONLY_IN_BASE") == "base"
+
+
 def test_ark_endpoint_helpers_derive_chat_and_responses_urls(monkeypatch):
     monkeypatch.setenv("ARK_API_ENDPOINT", "https://example.test/api/v3/chat/completions")
 

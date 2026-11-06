@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import aiosqlite
+import contextlib
 import datetime
 import json
 import sqlite3
@@ -8,13 +9,14 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
 
 from app.rag_embeddings import (
     EmbeddingMetadata,
     embed_text_with_metadata,
+    embed_texts_with_metadata,
     get_runtime_embedding_metadata,
     pack_embedding,
     unpack_embedding,
@@ -24,8 +26,9 @@ from app.runtime_config import get_runtime_bool, get_runtime_int, get_runtime_va
 DB_FILE = get_runtime_value("DB_FILE")
 logger = logging.getLogger(__name__)
 BOT_HISTORY_USERNAME = "mioo_bot"
-DB_SCHEMA_VERSION = 3
+DB_SCHEMA_VERSION = 4
 DB_SCHEMA_VERSION_KEY = "schema_version"
+REPLY_BACKFILL_MARKER_KEY = "reply_backfill_done"
 SQLITE_BUSY_TIMEOUT_MS = 5000
 
 
@@ -34,10 +37,19 @@ def _db_file_path() -> str:
     return get_runtime_value("DB_FILE") or DB_FILE
 
 
+_ENSURED_DB_PARENT_DIRS: set[str] = set()
+
+
 def _ensure_db_parent_dir(db_file: str) -> None:
     parent_dir = os.path.dirname(db_file)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
+    if not parent_dir:
+        return
+    # makedirs(exist_ok=True) on every DB call is pure syscall overhead; the
+    # directory only needs to be ensured once per path per process.
+    if parent_dir in _ENSURED_DB_PARENT_DIRS:
+        return
+    os.makedirs(parent_dir, exist_ok=True)
+    _ENSURED_DB_PARENT_DIRS.add(parent_dir)
 
 
 def _get_env_int(name: str, default: int) -> int:
@@ -71,6 +83,11 @@ def _recent_context_max_chars() -> int:
 
 def _rag_context_max_chars() -> int:
     return _get_env_int("RAG_CONTEXT_MAX_CHARS", 6000)
+
+
+def _rag_vector_candidate_limit() -> int:
+    """Upper bound on embedding rows loaded per vector search (0 = unlimited)."""
+    return _get_env_int("RAG_VECTOR_CANDIDATE_LIMIT", 50000)
 
 
 @dataclass(frozen=True)
@@ -423,6 +440,16 @@ async def _configure_async_sqlite_connection(db: aiosqlite.Connection) -> None:
     await _enable_foreign_keys(db)
 
 
+def _connect(db_file: str):
+    """Open a configured aiosqlite connection.
+
+    Explicit factory instead of monkeypatching aiosqlite.connect globally:
+    every runtime data-access path goes through here so PRAGMAs are applied
+    exactly once per connection.
+    """
+    return _ConfiguredAioSqliteConnection(aiosqlite.connect(db_file))
+
+
 class _ConfiguredAioSqliteConnection:
     def __init__(self, connection: aiosqlite.Connection):
         self._connection = connection
@@ -434,16 +461,6 @@ class _ConfiguredAioSqliteConnection:
 
     async def __aexit__(self, exc_type, exc, tb):
         return await self._connection.__aexit__(exc_type, exc, tb)
-
-
-_ORIGINAL_AIOSQLITE_CONNECT = aiosqlite.connect
-
-
-def _configured_aiosqlite_connect(*args, **kwargs):
-    return _ConfiguredAioSqliteConnection(_ORIGINAL_AIOSQLITE_CONNECT(*args, **kwargs))
-
-
-aiosqlite.connect = _configured_aiosqlite_connect  # type: ignore[assignment]
 
 
 def _get_message_columns(db: sqlite3.Connection) -> set[str]:
@@ -507,7 +524,7 @@ def _set_db_schema_version(db: sqlite3.Connection, version: int) -> None:
 def get_db_schema_version() -> int:
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
-    with sqlite3.connect(db_file) as db:
+    with contextlib.closing(sqlite3.connect(db_file)) as db:
         _configure_sqlite_connection(db)
         return _get_db_schema_version(db)
 
@@ -529,8 +546,23 @@ def _migrate_messages_table(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_tg ON messages (chat_id, telegram_message_id)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_messages_reply_db ON messages (reply_to_db_message_id)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_date ON messages (telegram_user_key, timestamp)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages (chat_id, id)")
 
-    # Best-effort backfill for old rows that embedded reply target in content.
+
+def _backfill_reply_metadata_from_content(db: sqlite3.Connection) -> None:
+    """One-shot backfill for old rows that embedded reply target in content.
+
+    The UPDATE is a full table scan; without a completion marker it re-ran on
+    every startup forever. The marker makes it a no-op after the first success
+    and stays compatible with rollbacks to older code (which simply re-runs it).
+    """
+    row = db.execute(
+        "SELECT 1 FROM db_metadata WHERE key = ?",
+        (REPLY_BACKFILL_MARKER_KEY,),
+    ).fetchone()
+    if row:
+        return
+
     db.execute(
         '''
         UPDATE messages
@@ -539,6 +571,16 @@ def _migrate_messages_table(db: sqlite3.Connection) -> None:
           AND content LIKE '[reply_to:%'
           AND INSTR(SUBSTR(content, 11), ']') > 0
         '''
+    )
+    db.execute(
+        '''
+        INSERT INTO db_metadata (key, value, updated_at)
+        VALUES (?, '1', CURRENT_TIMESTAMP)
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = CURRENT_TIMESTAMP
+        ''',
+        (REPLY_BACKFILL_MARKER_KEY,),
     )
 
 
@@ -768,7 +810,9 @@ def init_db():
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    with sqlite3.connect(db_file) as db:
+    # closing() fixes a connection handle leak: sqlite3's context manager only
+    # commits, it never closes, which on Windows keeps the file locked.
+    with contextlib.closing(sqlite3.connect(db_file)) as db:
         _configure_sqlite_connection(db)
         _init_db_metadata_table(db)
         previous_schema_version = _get_db_schema_version(db)
@@ -810,6 +854,7 @@ def init_db():
         _init_global_memory_facts_table(db)
         _init_user_memory_candidates_table(db)
         _init_webadmin_login_tokens_table(db)
+        _backfill_reply_metadata_from_content(db)
         _set_db_schema_version(db, DB_SCHEMA_VERSION)
 
         db.commit()
@@ -831,8 +876,7 @@ async def add_message(
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
-        await _enable_foreign_keys(db)
+    async with _connect(db_file) as db:
         # Add the new message
         cursor = await db.execute(
             """
@@ -881,8 +925,7 @@ async def add_message(
     try:
         vec, metadata = await _embed_message_content(username, content)
         blob, dim = pack_embedding(vec)
-        async with aiosqlite.connect(db_file) as db:
-            await _enable_foreign_keys(db)
+        async with _connect(db_file) as db:
             await db.execute(
                 "INSERT OR REPLACE INTO message_embeddings (message_id, chat_id, embedding, dim, model, backend, signature) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (message_id, chat_id, blob, dim, metadata.model, metadata.backend, metadata.signature),
@@ -899,8 +942,7 @@ async def get_recent_messages(chat_id: int, *, limit: Optional[int] = None) -> l
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
-        await _enable_foreign_keys(db)
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             SELECT id, chat_id, username, content, timestamp, reply_to_username FROM messages
@@ -922,8 +964,7 @@ async def get_oldest_messages(chat_id: int, *, limit: int) -> list[MessageRow]:
         return []
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
-    async with aiosqlite.connect(db_file) as db:
-        await _enable_foreign_keys(db)
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             SELECT id, chat_id, username, content, timestamp, reply_to_username FROM messages
@@ -967,18 +1008,27 @@ async def vector_search_messages(
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
-        await _enable_foreign_keys(db)
+    candidate_limit = _rag_vector_candidate_limit()
+    sql = '''
+        SELECT m.id, m.chat_id, m.username, m.content, m.timestamp, m.reply_to_username, e.embedding, e.dim, e.signature
+        FROM message_embeddings e
+        JOIN messages m ON m.id = e.message_id
+        WHERE e.chat_id = ?
+          AND (
+            e.signature = ?
+            OR ((e.signature IS NULL OR e.signature = '') AND e.dim = ?)
+          )
+    '''
+    params: list[Any] = [chat_id, query_metadata.signature, int(query_metadata.dim)]
+    if candidate_limit > 0:
+        # Bound memory usage on very large chats: rank only the newest N
+        # *compatible* embedding rows. Filtering signature after LIMIT would
+        # let drifted rows crowd current vectors out of the window.
+        sql += " ORDER BY e.message_id DESC LIMIT ?"
+        params.append(candidate_limit)
 
-        cursor = await db.execute(
-            '''
-            SELECT m.id, m.chat_id, m.username, m.content, m.timestamp, m.reply_to_username, e.embedding, e.dim, e.signature
-            FROM message_embeddings e
-            JOIN messages m ON m.id = e.message_id
-            WHERE e.chat_id = ?
-            ''',
-            (chat_id,),
-        )
+    async with _connect(db_file) as db:
+        cursor = await db.execute(sql, tuple(params))
         rows = await cursor.fetchall()
 
     if not rows:
@@ -998,7 +1048,11 @@ async def vector_search_messages(
                 continue
         elif dim != query_dim:
             continue
-        vec = unpack_embedding(blob, dim)
+        try:
+            vec = unpack_embedding(blob, dim)
+        except Exception:
+            logger.debug("Skipping undecodable embedding for message %s", row[0], exc_info=True)
+            continue
         message_rows.append(msg)
         vectors.append(vec)
 
@@ -1071,8 +1125,7 @@ async def keyword_search_messages(
     _ensure_db_parent_dir(db_file)
     effective_scan_limit = _rag_keyword_scan_back() if scan_limit is None else scan_limit
 
-    async with aiosqlite.connect(db_file) as db:
-        await _enable_foreign_keys(db)
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             SELECT id, chat_id, username, content, timestamp, reply_to_username
@@ -1205,7 +1258,7 @@ async def get_user_memory(telegram_user_key: str) -> Optional[UserMemoryRow]:
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             SELECT telegram_user_key, latest_display_name, memory_text, last_refreshed_date
@@ -1234,7 +1287,7 @@ async def upsert_user_memory(
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         await db.execute(
             '''
             INSERT INTO user_memories (
@@ -1292,93 +1345,100 @@ def _clamp_confidence(value: Any) -> float:
     return min(1.0, max(0.0, confidence))
 
 
-async def get_user_memory_facts(
-    telegram_user_key: str,
-    *,
-    limit: int = 8,
-    min_confidence: float = 0.0,
-) -> list[UserMemoryFactRow]:
-    if not telegram_user_key:
-        return []
+def _user_fact_from_row(row: tuple[Any, ...]) -> UserMemoryFactRow:
+    return UserMemoryFactRow(
+        id=int(row[0]),
+        telegram_user_key=str(row[1]),
+        fact_type=str(row[2]),
+        fact_text=str(row[3]),
+        confidence=float(row[4]),
+        evidence_message_ids=_decode_evidence_ids(row[5]),
+        first_observed_at=row[6],
+        last_confirmed_at=row[7],
+    )
 
+
+def _global_fact_from_row(row: tuple[Any, ...]) -> GlobalMemoryFactRow:
+    return GlobalMemoryFactRow(
+        id=int(row[0]),
+        chat_id=int(row[1]),
+        fact_type=str(row[2]),
+        fact_text=str(row[3]),
+        confidence=float(row[4]),
+        evidence_message_ids=_decode_evidence_ids(row[5]),
+        first_observed_at=row[6],
+        last_confirmed_at=row[7],
+    )
+
+
+async def _get_memory_facts(
+    *,
+    table: str,
+    key_column: str,
+    key_value: Any,
+    row_factory: Callable[[tuple[Any, ...]], Any],
+    limit: int,
+    min_confidence: float,
+) -> list[Any]:
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
-            '''
-            SELECT id, telegram_user_key, fact_type, fact_text, confidence,
+            f'''
+            SELECT id, {key_column}, fact_type, fact_text, confidence,
                    evidence_message_ids, first_observed_at, last_confirmed_at
-            FROM user_memory_facts
-            WHERE telegram_user_key = ? AND is_active = 1 AND confidence >= ?
+            FROM {table}
+            WHERE {key_column} = ? AND is_active = 1 AND confidence >= ?
             ORDER BY confidence DESC, updated_at DESC, id DESC
             LIMIT ?
             ''',
-            (telegram_user_key, min_confidence, limit),
+            (key_value, min_confidence, limit),
         )
         rows = await cursor.fetchall()
 
-    return [
-        UserMemoryFactRow(
-            id=int(row[0]),
-            telegram_user_key=str(row[1]),
-            fact_type=str(row[2]),
-            fact_text=str(row[3]),
-            confidence=float(row[4]),
-            evidence_message_ids=_decode_evidence_ids(row[5]),
-            first_observed_at=row[6],
-            last_confirmed_at=row[7],
-        )
-        for row in rows
-    ]
+    return [row_factory(row) for row in rows]
 
 
-async def get_global_memory_facts(
-    chat_id: int,
+async def _get_memory_fact_by_id(
     *,
-    limit: int = 8,
-    min_confidence: float = 0.0,
-) -> list[GlobalMemoryFactRow]:
+    table: str,
+    key_column: str,
+    row_factory: Callable[[tuple[Any, ...]], Any],
+    fact_id: int,
+) -> Any:
+    if fact_id <= 0:
+        return None
+
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
-            '''
-            SELECT id, chat_id, fact_type, fact_text, confidence,
+            f'''
+            SELECT id, {key_column}, fact_type, fact_text, confidence,
                    evidence_message_ids, first_observed_at, last_confirmed_at
-            FROM global_memory_facts
-            WHERE chat_id = ? AND is_active = 1 AND confidence >= ?
-            ORDER BY confidence DESC, updated_at DESC, id DESC
-            LIMIT ?
+            FROM {table}
+            WHERE id = ? AND is_active = 1
             ''',
-            (chat_id, min_confidence, limit),
+            (fact_id,),
         )
-        rows = await cursor.fetchall()
+        row = await cursor.fetchone()
 
-    return [
-        GlobalMemoryFactRow(
-            id=int(row[0]),
-            chat_id=int(row[1]),
-            fact_type=str(row[2]),
-            fact_text=str(row[3]),
-            confidence=float(row[4]),
-            evidence_message_ids=_decode_evidence_ids(row[5]),
-            first_observed_at=row[6],
-            last_confirmed_at=row[7],
-        )
-        for row in rows
-    ]
+    return row_factory(row) if row else None
 
 
-async def upsert_global_memory_facts(chat_id: int, facts: list[Mapping[str, Any]]) -> None:
-    if not facts:
-        return
-
+async def _upsert_memory_facts(
+    *,
+    table: str,
+    key_column: str,
+    key_value: Any,
+    facts: list[Mapping[str, Any]],
+) -> None:
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         for fact in facts:
             fact_type = str(fact.get("fact_type") or fact.get("type") or "note").strip().lower() or "note"
             fact_text = str(fact.get("fact_text") or fact.get("text") or "").strip()
@@ -1391,12 +1451,12 @@ async def upsert_global_memory_facts(chat_id: int, facts: list[Mapping[str, Any]
             confirmed_at = fact.get("last_confirmed_at") or fact.get("observed_at")
 
             cursor = await db.execute(
-                '''
+                f'''
                 SELECT evidence_message_ids, confidence, first_observed_at
-                FROM global_memory_facts
-                WHERE chat_id = ? AND fact_type = ? AND fact_text = ?
+                FROM {table}
+                WHERE {key_column} = ? AND fact_type = ? AND fact_text = ?
                 ''',
-                (chat_id, fact_type, fact_text),
+                (key_value, fact_type, fact_text),
             )
             existing = await cursor.fetchone()
 
@@ -1405,22 +1465,22 @@ async def upsert_global_memory_facts(chat_id: int, facts: list[Mapping[str, Any]
                 merged_confidence = max(float(existing[1] or 0.0), confidence)
                 first_observed_at = existing[2] or observed_at
                 await db.execute(
-                    '''
-                    UPDATE global_memory_facts
+                    f'''
+                    UPDATE {table}
                     SET confidence = ?,
                         evidence_message_ids = ?,
                         first_observed_at = ?,
                         last_confirmed_at = COALESCE(?, CURRENT_TIMESTAMP),
                         is_active = 1,
                         updated_at = CURRENT_TIMESTAMP
-                    WHERE chat_id = ? AND fact_type = ? AND fact_text = ?
+                    WHERE {key_column} = ? AND fact_type = ? AND fact_text = ?
                     ''',
                     (
                         merged_confidence,
                         _encode_evidence_ids(merged_evidence_ids),
                         first_observed_at,
                         confirmed_at,
-                        chat_id,
+                        key_value,
                         fact_type,
                         fact_text,
                     ),
@@ -1428,9 +1488,9 @@ async def upsert_global_memory_facts(chat_id: int, facts: list[Mapping[str, Any]
                 continue
 
             await db.execute(
-                '''
-                INSERT INTO global_memory_facts (
-                    chat_id,
+                f'''
+                INSERT INTO {table} (
+                    {key_column},
                     fact_type,
                     fact_text,
                     confidence,
@@ -1440,7 +1500,7 @@ async def upsert_global_memory_facts(chat_id: int, facts: list[Mapping[str, Any]
                 ) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
                 ''',
                 (
-                    chat_id,
+                    key_value,
                     fact_type,
                     fact_text,
                     confidence,
@@ -1452,115 +1512,216 @@ async def upsert_global_memory_facts(chat_id: int, facts: list[Mapping[str, Any]
         await db.commit()
 
 
-async def archive_global_memory_fact(chat_id: int, fact_id: int) -> bool:
+def _build_fact_update_assignments(
+    *,
+    fact_text: Optional[str],
+    fact_type: Optional[str],
+    confidence: Optional[float],
+) -> Optional[tuple[list[str], list[Any]]]:
+    assignments: list[str] = []
+    params: list[Any] = []
+    if fact_text is not None:
+        cleaned_text = fact_text.strip()
+        if not cleaned_text:
+            return None
+        assignments.append("fact_text = ?")
+        params.append(cleaned_text)
+    if fact_type is not None:
+        cleaned_type = fact_type.strip().lower() or "note"
+        assignments.append("fact_type = ?")
+        params.append(cleaned_type)
+    if confidence is not None:
+        assignments.append("confidence = ?")
+        params.append(_clamp_confidence(confidence))
+    if not assignments:
+        return None
+    return assignments, params
+
+
+async def _update_memory_fact(
+    *,
+    table: str,
+    key_column: Optional[str],
+    key_value: Any,
+    fact_id: int,
+    fact_text: Optional[str],
+    fact_type: Optional[str],
+    confidence: Optional[float],
+) -> bool:
     if fact_id <= 0:
         return False
 
+    built = _build_fact_update_assignments(
+        fact_text=fact_text,
+        fact_type=fact_type,
+        confidence=confidence,
+    )
+    if built is None:
+        return False
+    assignments, params = built
+
+    assignments.append("updated_at = CURRENT_TIMESTAMP")
+    where = f"id = ? AND is_active = 1"
+    params.append(fact_id)
+    if key_column is not None:
+        where += f" AND {key_column} = ?"
+        params.append(key_value)
+
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
-
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
-            '''
-            UPDATE global_memory_facts
-            SET is_active = 0,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND chat_id = ? AND is_active = 1
-            ''',
-            (fact_id, chat_id),
+            f"UPDATE {table} SET {', '.join(assignments)} WHERE {where}",
+            tuple(params),
         )
         await db.commit()
         return cursor.rowcount > 0
 
 
+async def _archive_memory_fact(
+    *,
+    table: str,
+    key_column: Optional[str],
+    key_value: Any,
+    fact_id: int,
+) -> bool:
+    if fact_id <= 0:
+        return False
+
+    db_file = _db_file_path()
+    _ensure_db_parent_dir(db_file)
+    if key_column is not None:
+        sql = f"UPDATE {table} SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND {key_column} = ? AND is_active = 1"
+        params: tuple[Any, ...] = (fact_id, key_value)
+    else:
+        sql = f"UPDATE {table} SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND is_active = 1"
+        params = (fact_id,)
+    async with _connect(db_file) as db:
+        cursor = await db.execute(sql, params)
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def get_user_memory_facts(
+    telegram_user_key: str,
+    *,
+    limit: int = 8,
+    min_confidence: float = 0.0,
+) -> list[UserMemoryFactRow]:
+    if not telegram_user_key:
+        return []
+
+    return await _get_memory_facts(
+        table="user_memory_facts",
+        key_column="telegram_user_key",
+        key_value=telegram_user_key,
+        row_factory=_user_fact_from_row,
+        limit=limit,
+        min_confidence=min_confidence,
+    )
+
+
+async def get_global_memory_facts(
+    chat_id: int,
+    *,
+    limit: int = 8,
+    min_confidence: float = 0.0,
+) -> list[GlobalMemoryFactRow]:
+    return await _get_memory_facts(
+        table="global_memory_facts",
+        key_column="chat_id",
+        key_value=chat_id,
+        row_factory=_global_fact_from_row,
+        limit=limit,
+        min_confidence=min_confidence,
+    )
+
+
+async def upsert_global_memory_facts(chat_id: int, facts: list[Mapping[str, Any]]) -> None:
+    if not facts:
+        return
+    await _upsert_memory_facts(
+        table="global_memory_facts",
+        key_column="chat_id",
+        key_value=chat_id,
+        facts=facts,
+    )
+
+
+async def archive_global_memory_fact(chat_id: int, fact_id: int) -> bool:
+    return await _archive_memory_fact(
+        table="global_memory_facts",
+        key_column="chat_id",
+        key_value=chat_id,
+        fact_id=fact_id,
+    )
+
+
 async def list_global_memory_chat_overviews(*, limit: int = 40) -> list[GlobalMemoryChatOverviewRow]:
+    if limit <= 0:
+        return []
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
-        message_cursor = await db.execute(
+    async with _connect(db_file) as db:
+        cursor = await db.execute(
             '''
-            SELECT summary.chat_id,
-                   summary.message_count,
-                   summary.latest_message_at,
-                   latest.username,
-                   latest.content
-            FROM (
+            WITH message_summary AS (
                 SELECT chat_id,
                        COUNT(*) AS message_count,
                        MAX(timestamp) AS latest_message_at
                 FROM messages
                 GROUP BY chat_id
-            ) summary
+            ), fact_summary AS (
+                SELECT chat_id, COUNT(*) AS global_fact_count
+                FROM global_memory_facts
+                WHERE is_active = 1
+                GROUP BY chat_id
+            ), chat_ids AS (
+                SELECT chat_id FROM message_summary
+                UNION
+                SELECT chat_id FROM fact_summary
+            ), overview AS (
+                SELECT chats.chat_id,
+                       COALESCE(m.message_count, 0) AS message_count,
+                       COALESCE(f.global_fact_count, 0) AS global_fact_count,
+                       m.latest_message_at
+                FROM chat_ids chats
+                LEFT JOIN message_summary m ON m.chat_id = chats.chat_id
+                LEFT JOIN fact_summary f ON f.chat_id = chats.chat_id
+                ORDER BY COALESCE(m.latest_message_at, '') DESC,
+                         global_fact_count DESC, message_count DESC, chats.chat_id DESC
+                LIMIT ?
+            )
+            SELECT overview.chat_id, overview.message_count, overview.global_fact_count,
+                   overview.latest_message_at, latest.username, latest.content
+            FROM overview
             LEFT JOIN messages latest ON latest.id = (
                 SELECT id
                 FROM messages
-                WHERE chat_id = summary.chat_id
+                WHERE chat_id = overview.chat_id
                 ORDER BY timestamp DESC, id DESC
                 LIMIT 1
             )
-            '''
+            ORDER BY COALESCE(overview.latest_message_at, '') DESC,
+                     overview.global_fact_count DESC, overview.message_count DESC,
+                     overview.chat_id DESC
+            ''',
+            (limit,),
         )
-        message_rows = await message_cursor.fetchall()
+        rows = await cursor.fetchall()
 
-        fact_cursor = await db.execute(
-            '''
-            SELECT chat_id, COUNT(*)
-            FROM global_memory_facts
-            WHERE is_active = 1
-            GROUP BY chat_id
-            '''
-        )
-        fact_rows = await fact_cursor.fetchall()
-
-    overview_by_chat: dict[int, dict[str, Any]] = {}
-    for row in message_rows:
-        chat_id = int(row[0])
-        overview_by_chat[chat_id] = {
-            "chat_id": chat_id,
-            "message_count": int(row[1] or 0),
-            "global_fact_count": 0,
-            "latest_message_at": row[2],
-            "latest_message_username": row[3],
-            "latest_message_preview": row[4],
-        }
-
-    for row in fact_rows:
-        chat_id = int(row[0])
-        existing = overview_by_chat.setdefault(
-            chat_id,
-            {
-                "chat_id": chat_id,
-                "message_count": 0,
-                "global_fact_count": 0,
-                "latest_message_at": None,
-                "latest_message_username": None,
-                "latest_message_preview": None,
-            },
-        )
-        existing["global_fact_count"] = int(row[1] or 0)
-
-    overviews = [
+    return [
         GlobalMemoryChatOverviewRow(
-            chat_id=value["chat_id"],
-            message_count=value["message_count"],
-            global_fact_count=value["global_fact_count"],
-            latest_message_at=value["latest_message_at"],
-            latest_message_username=value["latest_message_username"],
-            latest_message_preview=value["latest_message_preview"],
+            chat_id=int(row[0]),
+            message_count=int(row[1]),
+            global_fact_count=int(row[2]),
+            latest_message_at=row[3],
+            latest_message_username=row[4],
+            latest_message_preview=row[5],
         )
-        for value in overview_by_chat.values()
+        for row in rows
     ]
-    overviews.sort(
-        key=lambda row: (
-            row.latest_message_at or "",
-            row.global_fact_count,
-            row.message_count,
-            row.chat_id,
-        ),
-        reverse=True,
-    )
-    return overviews[: max(0, limit)]
 
 
 def _webadmin_token_from_row(row) -> WebAdminLoginTokenRow:
@@ -1595,7 +1756,7 @@ async def create_webadmin_login_token(
     _ensure_db_parent_dir(db_file)
     expires_at = _utc_timestamp_after(ttl_seconds)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         await db.execute("DELETE FROM webadmin_login_tokens WHERE expires_at <= datetime('now', '-1 day')")
         cursor = await db.execute(
             '''
@@ -1630,7 +1791,7 @@ async def consume_webadmin_login_token(token_hash: str) -> Optional[WebAdminLogi
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             '''
@@ -1661,7 +1822,7 @@ async def get_webadmin_dashboard_stats() -> WebAdminDashboardStats:
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             SELECT
@@ -1722,7 +1883,7 @@ async def list_webadmin_chat_messages(
     query += " ORDER BY id DESC LIMIT ?"
     params.append(max(1, min(int(limit or 100), 500)))
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(query, tuple(params))
         rows = await cursor.fetchall()
 
@@ -1751,72 +1912,25 @@ async def update_global_memory_fact(
     fact_type: Optional[str] = None,
     confidence: Optional[float] = None,
 ) -> bool:
-    if fact_id <= 0:
-        return False
-
-    assignments: list[str] = []
-    params: list[Any] = []
-    if fact_text is not None:
-        cleaned_text = fact_text.strip()
-        if not cleaned_text:
-            return False
-        assignments.append("fact_text = ?")
-        params.append(cleaned_text)
-    if fact_type is not None:
-        cleaned_type = fact_type.strip().lower() or "note"
-        assignments.append("fact_type = ?")
-        params.append(cleaned_type)
-    if confidence is not None:
-        assignments.append("confidence = ?")
-        params.append(_clamp_confidence(confidence))
-    if not assignments:
-        return False
-
-    assignments.append("updated_at = CURRENT_TIMESTAMP")
-    params.extend([fact_id, chat_id])
-
-    db_file = _db_file_path()
-    _ensure_db_parent_dir(db_file)
-    async with aiosqlite.connect(db_file) as db:
-        cursor = await db.execute(
-            f"UPDATE global_memory_facts SET {', '.join(assignments)} WHERE id = ? AND chat_id = ? AND is_active = 1",
-            tuple(params),
-        )
-        await db.commit()
-        return cursor.rowcount > 0
+    return await _update_memory_fact(
+        table="global_memory_facts",
+        key_column="chat_id",
+        key_value=chat_id,
+        fact_id=fact_id,
+        fact_text=fact_text,
+        fact_type=fact_type,
+        confidence=confidence,
+    )
 
 
 async def get_user_memory_fact_by_id(fact_id: int) -> Optional[UserMemoryFactRow]:
-    if fact_id <= 0:
-        return None
-
-    db_file = _db_file_path()
-    _ensure_db_parent_dir(db_file)
-
-    async with aiosqlite.connect(db_file) as db:
-        cursor = await db.execute(
-            '''
-            SELECT id, telegram_user_key, fact_type, fact_text, confidence,
-                   evidence_message_ids, first_observed_at, last_confirmed_at
-            FROM user_memory_facts
-            WHERE id = ? AND is_active = 1
-            ''',
-            (fact_id,),
-        )
-        row = await cursor.fetchone()
-
-    if not row:
-        return None
-    return UserMemoryFactRow(
-        id=int(row[0]),
-        telegram_user_key=str(row[1]),
-        fact_type=str(row[2]),
-        fact_text=str(row[3]),
-        confidence=float(row[4]),
-        evidence_message_ids=_decode_evidence_ids(row[5]),
-        first_observed_at=row[6],
-        last_confirmed_at=row[7],
+    fact = await _get_memory_fact_by_id(
+        table="user_memory_facts",
+        key_column="telegram_user_key",
+        row_factory=_user_fact_from_row,
+        fact_id=fact_id,
     )
+    return fact if isinstance(fact, UserMemoryFactRow) else None
 
 
 async def update_user_memory_fact(
@@ -1826,58 +1940,24 @@ async def update_user_memory_fact(
     fact_type: Optional[str] = None,
     confidence: Optional[float] = None,
 ) -> bool:
-    if fact_id <= 0:
-        return False
-
-    assignments: list[str] = []
-    params: list[Any] = []
-    if fact_text is not None:
-        cleaned_text = fact_text.strip()
-        if not cleaned_text:
-            return False
-        assignments.append("fact_text = ?")
-        params.append(cleaned_text)
-    if fact_type is not None:
-        cleaned_type = fact_type.strip().lower() or "note"
-        assignments.append("fact_type = ?")
-        params.append(cleaned_type)
-    if confidence is not None:
-        assignments.append("confidence = ?")
-        params.append(_clamp_confidence(confidence))
-    if not assignments:
-        return False
-
-    assignments.append("updated_at = CURRENT_TIMESTAMP")
-    params.append(fact_id)
-
-    db_file = _db_file_path()
-    _ensure_db_parent_dir(db_file)
-    async with aiosqlite.connect(db_file) as db:
-        cursor = await db.execute(
-            f"UPDATE user_memory_facts SET {', '.join(assignments)} WHERE id = ? AND is_active = 1",
-            tuple(params),
-        )
-        await db.commit()
-        return cursor.rowcount > 0
+    return await _update_memory_fact(
+        table="user_memory_facts",
+        key_column=None,
+        key_value=None,
+        fact_id=fact_id,
+        fact_text=fact_text,
+        fact_type=fact_type,
+        confidence=confidence,
+    )
 
 
 async def archive_user_memory_fact(fact_id: int) -> bool:
-    if fact_id <= 0:
-        return False
-
-    db_file = _db_file_path()
-    _ensure_db_parent_dir(db_file)
-    async with aiosqlite.connect(db_file) as db:
-        cursor = await db.execute(
-            '''
-            UPDATE user_memory_facts
-            SET is_active = 0, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND is_active = 1
-            ''',
-            (fact_id,),
-        )
-        await db.commit()
-        return cursor.rowcount > 0
+    return await _archive_memory_fact(
+        table="user_memory_facts",
+        key_column=None,
+        key_value=None,
+        fact_id=fact_id,
+    )
 
 
 async def archive_user_memory_facts(fact_ids: list[int]) -> int:
@@ -1888,7 +1968,7 @@ async def archive_user_memory_facts(fact_ids: list[int]) -> int:
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
     placeholders = ",".join("?" for _ in valid_ids)
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             f'''
             UPDATE user_memory_facts
@@ -1925,7 +2005,7 @@ async def upsert_user_memory_candidate(
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             SELECT id, confidence, evidence_message_ids, priority
@@ -2019,7 +2099,7 @@ async def get_user_memory_candidate(candidate_id: int) -> Optional[UserMemoryCan
 
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             SELECT id, telegram_user_key, fact_type, fact_text, confidence,
@@ -2058,7 +2138,7 @@ async def list_user_memory_candidates(
     query += " ORDER BY CASE priority WHEN 'fast' THEN 0 ELSE 1 END, id DESC LIMIT ?"
     params.append(limit)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(query, tuple(params))
         rows = await cursor.fetchall()
 
@@ -2071,7 +2151,7 @@ async def count_pending_user_memory_candidates(telegram_user_key: str) -> int:
 
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             SELECT COUNT(*)
@@ -2096,7 +2176,7 @@ async def update_user_memory_candidate_status(
 
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             UPDATE user_memory_candidates
@@ -2126,7 +2206,7 @@ async def mark_user_memory_candidates_status(
 
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             f'''
             UPDATE user_memory_candidates
@@ -2152,7 +2232,7 @@ async def list_user_memory_overviews(*, limit: Optional[int] = 50) -> list[UserM
         limit_clause = "\n            LIMIT ?"
         params = (limit,)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             f'''
             WITH memory_keys AS (
@@ -2223,7 +2303,7 @@ async def search_user_memories(query: str, *, limit: int = 20) -> list[UserMemor
     _ensure_db_parent_dir(db_file)
     like_query = f"%{needle}%"
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             WITH display_names AS (
@@ -2281,7 +2361,7 @@ async def get_latest_display_name_for_user(telegram_user_key: str) -> Optional[s
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
             SELECT latest_display_name
@@ -2315,82 +2395,12 @@ async def upsert_user_memory_facts(
 ) -> None:
     if not telegram_user_key or not facts:
         return
-
-    db_file = _db_file_path()
-    _ensure_db_parent_dir(db_file)
-
-    async with aiosqlite.connect(db_file) as db:
-        for fact in facts:
-            fact_type = str(fact.get("fact_type") or fact.get("type") or "note").strip().lower() or "note"
-            fact_text = str(fact.get("fact_text") or fact.get("text") or "").strip()
-            if not fact_text:
-                continue
-
-            confidence = _clamp_confidence(fact.get("confidence", 0.5))
-            new_evidence_ids = _decode_evidence_ids(fact.get("evidence_message_ids") or fact.get("evidence_ids"))
-            observed_at = fact.get("first_observed_at") or fact.get("observed_at")
-            confirmed_at = fact.get("last_confirmed_at") or fact.get("observed_at")
-
-            cursor = await db.execute(
-                '''
-                SELECT evidence_message_ids, confidence, first_observed_at
-                FROM user_memory_facts
-                WHERE telegram_user_key = ? AND fact_type = ? AND fact_text = ?
-                ''',
-                (telegram_user_key, fact_type, fact_text),
-            )
-            existing = await cursor.fetchone()
-
-            if existing:
-                merged_evidence_ids = _decode_evidence_ids(existing[0]) + new_evidence_ids
-                merged_confidence = max(float(existing[1] or 0.0), confidence)
-                first_observed_at = existing[2] or observed_at
-                await db.execute(
-                    '''
-                    UPDATE user_memory_facts
-                    SET confidence = ?,
-                        evidence_message_ids = ?,
-                        first_observed_at = ?,
-                        last_confirmed_at = COALESCE(?, CURRENT_TIMESTAMP),
-                        is_active = 1,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE telegram_user_key = ? AND fact_type = ? AND fact_text = ?
-                    ''',
-                    (
-                        merged_confidence,
-                        _encode_evidence_ids(merged_evidence_ids),
-                        first_observed_at,
-                        confirmed_at,
-                        telegram_user_key,
-                        fact_type,
-                        fact_text,
-                    ),
-                )
-                continue
-
-            await db.execute(
-                '''
-                INSERT INTO user_memory_facts (
-                    telegram_user_key,
-                    fact_type,
-                    fact_text,
-                    confidence,
-                    evidence_message_ids,
-                    first_observed_at,
-                    last_confirmed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
-                ''',
-                (
-                    telegram_user_key,
-                    fact_type,
-                    fact_text,
-                    confidence,
-                    _encode_evidence_ids(new_evidence_ids),
-                    observed_at,
-                    confirmed_at,
-                ),
-            )
-        await db.commit()
+    await _upsert_memory_facts(
+        table="user_memory_facts",
+        key_column="telegram_user_key",
+        key_value=telegram_user_key,
+        facts=facts,
+    )
 
 
 async def get_user_messages_for_memory(
@@ -2414,16 +2424,19 @@ async def get_user_messages_for_memory(
         WHERE telegram_user_key = ?
         '''
     )
+    # Sargable equivalents of date(timestamp) > / <= date(?): wrapping the
+    # column in date() defeated the (telegram_user_key, timestamp) index.
+    # For 'YYYY-MM-DD' boundaries both forms select the same rows.
     if start_date_exclusive:
-        query += " AND date(timestamp) > date(?)"
+        query += " AND timestamp >= date(?, '+1 day')"
         params.append(start_date_exclusive)
-    query += " AND date(timestamp) <= date(?) ORDER BY id ASC"
+    query += " AND timestamp < date(?, '+1 day') ORDER BY id ASC"
     params.append(end_date_inclusive)
     if limit and limit > 0:
         query += " LIMIT ?"
         params.append(limit)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(query, tuple(params))
         rows = await cursor.fetchall()
 
@@ -2437,7 +2450,7 @@ async def get_sticker_text(file_unique_id: str) -> Optional[str]:
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         cursor = await db.execute(
             "SELECT description FROM sticker_descriptions WHERE file_unique_id = ?",
             (file_unique_id,),
@@ -2469,7 +2482,7 @@ async def upsert_sticker_text(
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         await db.execute(
             '''
             INSERT INTO sticker_descriptions (
@@ -2523,7 +2536,7 @@ async def record_sticker_reply_usage(file_unique_id: str) -> None:
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         await db.execute(
             '''
             UPDATE sticker_descriptions
@@ -2563,10 +2576,10 @@ async def find_sticker_reply_candidates(query_text: str, *, limit: int = 12) -> 
         FROM sticker_descriptions
         WHERE file_id IS NOT NULL
           AND TRIM(file_id) <> ''
-                    AND COALESCE(safe_for_reply, 1) = 1
+                    AND safe_for_reply = 1
     '''
 
-    async with aiosqlite.connect(db_file) as db:
+    async with _connect(db_file) as db:
         if terms:
             clauses = []
             params: list[Any] = []
@@ -2615,8 +2628,7 @@ async def get_embedding_health_report() -> dict[str, Any]:
         "reasons": [],
     }
 
-    async with aiosqlite.connect(db_file) as db:
-        await _enable_foreign_keys(db)
+    async with _connect(db_file) as db:
 
         cursor = await db.execute("SELECT COUNT(*) FROM messages")
         report["messages"] = int((await cursor.fetchone() or [0])[0])
@@ -2693,51 +2705,68 @@ async def reindex_message_embeddings(*, chat_id: Optional[int] = None) -> dict[s
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    async with aiosqlite.connect(db_file) as db:
-        await _enable_foreign_keys(db)
-        if chat_id is None:
-            cursor = await db.execute(
-                "SELECT id, chat_id, username, content FROM messages ORDER BY id ASC"
-            )
-        else:
-            cursor = await db.execute(
-                "SELECT id, chat_id, username, content FROM messages WHERE chat_id = ? ORDER BY id ASC",
-                (chat_id,),
-            )
-        rows = await cursor.fetchall()
+    # Only rows that are missing an embedding or carry a drifted signature
+    # need re-embedding; the end state is identical to a full rebuild.
+    where_clause = "LEFT JOIN message_embeddings e ON e.message_id = m.id WHERE (e.message_id IS NULL OR e.signature IS NULL OR e.signature != ?)"
+    params: list[Any] = [runtime.signature]
+    if chat_id is not None:
+        where_clause += " AND m.chat_id = ?"
+        params.append(chat_id)
 
-        processed = 0
-        for message_id, row_chat_id, username, content in rows:
-            vec, metadata = await _embed_message_content(str(username), str(content))
-            blob, dim = pack_embedding(vec)
-            await db.execute(
-                '''
-                INSERT OR REPLACE INTO message_embeddings (
-                    message_id,
-                    chat_id,
-                    embedding,
-                    dim,
-                    model,
-                    backend,
-                    signature,
-                    created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                ''',
-                (
-                    int(message_id),
-                    int(row_chat_id),
-                    blob,
-                    dim,
-                    metadata.model,
-                    metadata.backend,
-                    metadata.signature,
-                ),
-            )
-            processed += 1
-            if processed % 50 == 0:
-                await db.commit()
+    fetch_sql = f'''
+        SELECT m.id, m.chat_id, m.username, m.content
+        FROM messages m
+        {where_clause}
+    '''
 
-        await db.commit()
+    processed = 0
+    batch_size = 64
+    last_id = 0
+    # Page by id and close the read connection before embedding. A cursor held
+    # open across model inference keeps a SQLite lock that concurrent message
+    # writes then fail with "database is locked".
+    while True:
+        async with _connect(db_file) as db:
+            cursor = await db.execute(
+                fetch_sql + " AND m.id > ? ORDER BY m.id ASC LIMIT ?",
+                tuple(params + [last_id, batch_size]),
+            )
+            chunk = await cursor.fetchall()
+        if not chunk:
+            break
+        last_id = int(chunk[-1][0])
+
+        texts = [f"{username}: {content}" for _, _, username, content in chunk]
+        vectors, metadata = await embed_texts_with_metadata(texts)
+
+        async with _connect(db_file) as db:
+            for (message_id, row_chat_id, _username, _content), vec in zip(chunk, vectors):
+                blob, dim = pack_embedding(vec)
+                await db.execute(
+                    '''
+                    INSERT OR REPLACE INTO message_embeddings (
+                        message_id,
+                        chat_id,
+                        embedding,
+                        dim,
+                        model,
+                        backend,
+                        signature,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ''',
+                    (
+                        int(message_id),
+                        int(row_chat_id),
+                        blob,
+                        dim,
+                        metadata.model,
+                        metadata.backend,
+                        metadata.signature,
+                    ),
+                )
+                processed += 1
+            await db.commit()
 
     return {
         "reindexed": processed,

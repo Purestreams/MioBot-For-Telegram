@@ -38,6 +38,42 @@ MAX_SOURCE_MESSAGES = 200
 MAX_CANDIDATES_FOR_REFRESH = 30
 
 
+class _DailyMemoryRefreshQuota:
+    """In-process per-day counter bounding LLM memory-refresh calls per user."""
+
+    def __init__(self) -> None:
+        self._dates: dict[str, dt.date] = {}
+        self._counts: dict[str, int] = {}
+
+    def reset(self) -> None:
+        self._dates.clear()
+        self._counts.clear()
+
+    def try_acquire(self, telegram_user_key: str, *, limit: int, today: dt.date) -> bool:
+        if limit <= 0:
+            return False
+        if self._dates.get(telegram_user_key) != today:
+            self._dates[telegram_user_key] = today
+            self._counts[telegram_user_key] = 0
+        if self._counts[telegram_user_key] >= limit:
+            return False
+        self._counts[telegram_user_key] += 1
+        return True
+
+    def release(self, telegram_user_key: str, *, today: dt.date) -> None:
+        """Give back a slot when the LLM call did not complete a refresh."""
+        if self._dates.get(telegram_user_key) != today:
+            return
+        self._counts[telegram_user_key] = max(0, self._counts.get(telegram_user_key, 0) - 1)
+
+
+_MEMORY_REFRESH_QUOTA = _DailyMemoryRefreshQuota()
+
+
+def _memory_refresh_daily_limit() -> int:
+    return get_runtime_int("MEMORY_REFRESH_DAILY_LIMIT", 24)
+
+
 @dataclass(frozen=True)
 class MemoryRefreshPayload:
     memory_text: str
@@ -812,36 +848,60 @@ async def refresh_user_memory_if_due(
         )
         return current.memory_text if current and current.memory_text else None
 
-    source_messages = _format_messages_for_memory(rows)
-    completion = await chat_completion_text(
-        messages=_build_memory_messages(
-            display_name=latest_display_name,
-            existing_memory=current.memory_text if current else "",
-            existing_facts=_format_facts_for_prompt(existing_facts),
-            pending_candidates=_format_candidates_for_prompt(pending_candidates),
-            source_messages=source_messages,
-            target_end_date=target_date_str,
-        ),
-        model=model,
-        temperature=0.2,
-        max_tokens=700,
-    )
-    payload = _parse_memory_refresh_payload(completion, rows)
-    if not payload.memory_text:
-        logger.warning("User memory refresh returned empty content for %s", telegram_user_key)
-        return current.memory_text if current and current.memory_text else None
+    daily_limit = _memory_refresh_daily_limit()
+    acquired_quota = False
+    if not force:
+        if not _MEMORY_REFRESH_QUOTA.try_acquire(
+            telegram_user_key,
+            limit=daily_limit,
+            today=today,
+        ):
+            logger.info(
+                "Skipping memory refresh LLM call for %s: daily limit %d reached",
+                telegram_user_key,
+                daily_limit,
+            )
+            return current.memory_text if current and current.memory_text else None
+        acquired_quota = True
 
-    await archive_user_memory_facts(payload.archive_fact_ids)
-    await upsert_user_memory(
-        telegram_user_key,
-        latest_display_name=latest_display_name,
-        memory_text=payload.memory_text,
-        last_refreshed_date=target_date_str,
-    )
-    await upsert_user_memory_facts(telegram_user_key, payload.facts)
-    await mark_user_memory_candidates_status(
-        [candidate.id for candidate in pending_candidates],
-        "accepted",
-        review_note="consolidated by memory refresh",
-    )
-    return payload.memory_text
+    refresh_completed = False
+    try:
+        source_messages = _format_messages_for_memory(rows)
+        completion = await chat_completion_text(
+            messages=_build_memory_messages(
+                display_name=latest_display_name,
+                existing_memory=current.memory_text if current else "",
+                existing_facts=_format_facts_for_prompt(existing_facts),
+                pending_candidates=_format_candidates_for_prompt(pending_candidates),
+                source_messages=source_messages,
+                target_end_date=target_date_str,
+            ),
+            model=model,
+            temperature=0.2,
+            max_tokens=700,
+        )
+        payload = _parse_memory_refresh_payload(completion, rows)
+        if not payload.memory_text:
+            logger.warning("User memory refresh returned empty content for %s", telegram_user_key)
+            return current.memory_text if current and current.memory_text else None
+
+        await archive_user_memory_facts(payload.archive_fact_ids)
+        await upsert_user_memory(
+            telegram_user_key,
+            latest_display_name=latest_display_name,
+            memory_text=payload.memory_text,
+            last_refreshed_date=target_date_str,
+        )
+        await upsert_user_memory_facts(telegram_user_key, payload.facts)
+        await mark_user_memory_candidates_status(
+            [candidate.id for candidate in pending_candidates],
+            "accepted",
+            review_note="consolidated by memory refresh",
+        )
+        refresh_completed = True
+        return payload.memory_text
+    finally:
+        # Failed writes, parsing, and cancellation must release the reservation
+        # just like a provider timeout or an empty response.
+        if acquired_quota and not refresh_completed:
+            _MEMORY_REFRESH_QUOTA.release(telegram_user_key, today=today)

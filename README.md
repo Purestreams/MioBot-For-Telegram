@@ -127,7 +127,7 @@ The admin UI supports Chinese and English, browsing chat history, editing person
 | Entrypoint and handlers | [main.py](main.py) | Telegram setup, handler registration, startup health checks |
 | Startup maintenance | [app/startup.py](app/startup.py) | Background or blocking embedding reindex on startup |
 | Runtime config | [app/runtime_config.py](app/runtime_config.py) | Loads env files and derives Ark/ZAN chat/Responses endpoints |
-| LLM abstraction | [app/ai_model.py](app/ai_model.py) | Ark, ZAN, Azure OpenAI, and Ollama chat completion wrapper |
+| LLM abstraction | [app/ai_model.py](app/ai_model.py) | Ark and ZAN OpenAI-compatible chat completion wrapper |
 | Rendering | [app/text2md.py](app/text2md.py), [app/md2jpg.py](app/md2jpg.py) | Text shaping, HTML rendering, Playwright screenshot |
 | Media | [app/youtube_dl.py](app/youtube_dl.py), [app/twitter_downloader.py](app/twitter_downloader.py), [app/zhihu_dl.py](app/zhihu_dl.py) | Download, compression, captions, fallback parsing, and type-aware Zhihu extraction |
 | Group replies | [app/reply2message.py](app/reply2message.py), [main.py](main.py) | Structured activation probe, reply generation, output guards, sticker selection |
@@ -142,9 +142,9 @@ The admin UI supports Chinese and English, browsing chat history, editing person
 
 ### Startup And Runtime Configuration
 
-Startup begins in [main.py](main.py). The first important step is calling [app/runtime_config.py](app/runtime_config.py) before importing modules that read environment variables at import time. Runtime values are loaded with first-value-wins semantics: an existing process environment value is kept, then `config/runtime.env` is loaded, then `config/runtime.local.env`, then built-in defaults are applied.
+Startup begins in [main.py](main.py). The first important step is calling [app/runtime_config.py](app/runtime_config.py) before importing modules that read environment variables at import time. Runtime values are loaded with first-value-wins semantics: an existing process environment value is kept, then `config/runtime.local.env` is loaded, then `config/runtime.env`, then built-in defaults are applied.
 
-The LLM provider is configured once through [app/ai_model.py](app/ai_model.py). `LLM_PROVIDER` selects `ark`, `zan`, `azure`, or `ollama`. Ark uses one external endpoint, `ARK_API_ENDPOINT`; runtime helpers derive both `/chat/completions` and `/responses` URLs from that value so text and vision stay on the same base endpoint. ZAN uses `ZAN_OPENAI_BASE_URL` for OpenAI-compatible chat and vision.
+The LLM provider is configured once through [app/ai_model.py](app/ai_model.py). `LLM_PROVIDER` selects `ark` or `zan`; both are OpenAI-compatible `/chat/completions` providers. Ark uses one external endpoint, `ARK_API_ENDPOINT`; runtime helpers derive both `/chat/completions` and `/responses` URLs from that value so text and vision stay on the same base endpoint. ZAN uses `ZAN_OPENAI_BASE_URL` for OpenAI-compatible chat and vision. Azure OpenAI and Ollama support was removed.
 
 Before polling starts, the bot:
 
@@ -343,16 +343,14 @@ WEBADMIN_SESSION_TTL_SECONDS=43200
 WEBADMIN_COOKIE_SECURE=0
 WEBADMIN_SECRET_KEY=
 
-# Provider selection: ark | zan | azure | ollama
+# Provider selection: ark | zan (azure and ollama were removed)
 LLM_PROVIDER=zan
 LLM_ENABLE_THINKING=0
 LLM_LOG_CACHE_HEADERS=0
-
-# Azure OpenAI
-AZURE_OPENAI_ENDPOINT=
-AZURE_OPENAI_API_KEY=
-AZURE_OPENAI_API_VERSION=2024-04-01-preview
-AZURE_OPENAI_DEPLOYMENT_NAME=gpt-5-mini
+# Global bound on concurrent LLM calls (0 disables the limit).
+LLM_MAX_CONCURRENCY=4
+# Per-request timeout (seconds) for LLM providers.
+LLM_REQUEST_TIMEOUT=60
 
 # Ark text and vision
 ARK_API_ENDPOINT=https://ark.cn-beijing.volces.com/api/v3/chat/completions
@@ -367,14 +365,12 @@ ZAN_MODEL=qwen3.7-plus
 # Optional; defaults to ZAN_MODEL.
 ZAN_VISION_MODEL=qwen3.7-plus
 
-# Ollama
-OLLAMA_ENDPOINT=http://100.69.97.8:11434
-OLLAMA_MODEL=gpt-oss:20b
-
 # Database and retrieval
 DB_FILE=data/message_history.db
 MESSAGE_REVIEW_BACK=80
 RAG_TOP_K=12
+# Upper bound on embedding rows ranked per vector search (0 = unlimited).
+RAG_VECTOR_CANDIDATE_LIMIT=50000
 PROBE_MESSAGE_REVIEW_BACK=12
 PROMPT_CACHE_ANCHOR_MESSAGES=12
 EMBED_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
@@ -510,9 +506,6 @@ sudo apt-get install -y ffmpeg fonts-noto-cjk
 Optional dependencies:
 
 ```bash
-# Azure provider
-uv pip install openai
-
 # /med2jpg support
 sudo apt-get install -y texlive-xetex texlive-latex-extra texlive-pstricks texlive-lang-chinese
 uv sync --extra med
@@ -595,7 +588,6 @@ Live tests require real credentials or network access and are intentionally excl
 | Twitter/X extraction fails | Protected content, login required, or rate limits | Provide `config/x.com_cookies.txt` or cookie env vars |
 | Zhihu extraction fails | Login required or rate limits | Provide `config/zhihu_cookies.txt` or `ZHIHU_COOKIE` / `ZHIHU_COOKIE_FILE` |
 | `/med2jpg` fails | TeX/PDF dependencies missing | Install `texlive-xetex`, `texlive-latex-extra`, `texlive-pstricks`, `texlive-lang-chinese`, then run `uv sync --extra med` |
-| Azure provider fails | Missing `openai` package or Azure settings | Install `openai` and complete Azure env vars |
 
 ## License
 
@@ -719,9 +711,9 @@ Web Admin 支持中英文切换、浏览聊天记录、编辑个人记忆摘要�
 
 ### 启动和运行时配置
 
-启动入口在 [main.py](main.py)。程序会先调用 [app/runtime_config.py](app/runtime_config.py) 加载运行时配置，再导入依赖环境变量的模块。配置采用 first-value-wins：已有进程环境变量优先，然后加载 `config/runtime.env`、`config/runtime.local.env`，最后补内置默认值。
+启动入口在 [main.py](main.py)。程序会先调用 [app/runtime_config.py](app/runtime_config.py) 加载运行时配置，再导入依赖环境变量的模块。配置采用 first-value-wins：已有进程环境变量优先，然后加载 `config/runtime.local.env`、`config/runtime.env`，最后补内置默认值。
 
-[app/ai_model.py](app/ai_model.py) 负责统一配置文本模型 provider。`LLM_PROVIDER` 可选 `ark`、`zan`、`azure`、`ollama`。Ark 只暴露一个外部配置 `ARK_API_ENDPOINT`；运行时会自动推导 `/chat/completions` 和 `/responses`。ZAN 使用 `ZAN_OPENAI_BASE_URL` 提供 OpenAI 兼容的文本与视觉接口。
+[app/ai_model.py](app/ai_model.py) 负责统一配置文本模型 provider。`LLM_PROVIDER` 可选 `ark` 或 `zan`（两者都是 OpenAI 兼容的 `/chat/completions` provider；azure 和 ollama 支持已移除）。Ark 只暴露一个外部配置 `ARK_API_ENDPOINT`；运行时会自动推导 `/chat/completions` 和 `/responses`。ZAN 使用 `ZAN_OPENAI_BASE_URL` 提供 OpenAI 兼容的文本与视觉接口。
 
 开始 polling 前，启动流程会完成这些工作：
 
@@ -921,10 +913,14 @@ WEBADMIN_SESSION_TTL_SECONDS=43200
 WEBADMIN_COOKIE_SECURE=0
 WEBADMIN_SECRET_KEY=
 
-# Provider: ark | zan | azure | ollama
+# Provider: ark | zan（azure 和 ollama 已移除）
 LLM_PROVIDER=zan
 LLM_ENABLE_THINKING=0
 LLM_LOG_CACHE_HEADERS=0
+# 全局 LLM 并发上限（0 表示不限制）
+LLM_MAX_CONCURRENCY=4
+# LLM 请求超时（秒）
+LLM_REQUEST_TIMEOUT=60
 
 # Ark text and vision
 ARK_API_ENDPOINT=https://ark.cn-beijing.volces.com/api/v3/chat/completions
@@ -942,6 +938,8 @@ ZAN_VISION_MODEL=qwen3.7-plus
 DB_FILE=data/message_history.db
 MESSAGE_REVIEW_BACK=80
 RAG_TOP_K=12
+# 向量检索每次排序的 embedding 行上限（0 = 不限制）
+RAG_VECTOR_CANDIDATE_LIMIT=50000
 PROBE_MESSAGE_REVIEW_BACK=12
 PROMPT_CACHE_ANCHOR_MESSAGES=12
 EMBED_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2

@@ -762,6 +762,39 @@ def test_handle_medjpg_reports_render_failure_details(monkeypatch):
     assert any("PDF generation failed" in reply for reply in message.replies)
 
 
+def test_handle_medjpg_strips_command_prefix_before_llm(monkeypatch):
+    captured = {}
+
+    class _FakeMessage:
+        def __init__(self):
+            self.message_id = 778
+            self.text = "/med2jpg@MioooooooooBot 开一份帕罗西汀处方"
+            self.replies = []
+
+        async def reply_text(self, text, **kwargs):
+            self.replies.append(text)
+            return SimpleNamespace(delete=lambda: None)
+
+    class _FakeBot:
+        async def send_document(self, **kwargs):
+            return None
+
+    async def fake_generate_med(prompt):
+        captured["prompt"] = prompt
+        return None  # force the empty-payload error path; prompt capture is what matters
+
+    monkeypatch.setattr(main, "generate_med", fake_generate_med)
+
+    message = _FakeMessage()
+    update = SimpleNamespace(message=message, effective_chat=SimpleNamespace(id=1))
+    context = SimpleNamespace(bot=_FakeBot())
+
+    asyncio.run(main.handle_medjpg(update, context))
+
+    # The command token (with @botname suffix) must not reach the LLM.
+    assert captured["prompt"] == "开一份帕罗西汀处方"
+
+
 def test_handle_twitter_media_message_offloads_sync_extraction(monkeypatch):
     class _FakeMessage:
         def __init__(self):
@@ -1231,6 +1264,10 @@ def test_process_video_link_request_sends_video_with_preview(monkeypatch, tmp_pa
     async def _fake_compress_video_if_needed(_path):
         return str(created_path)
 
+    async def _fake_get_video_send_metadata(path):
+        assert path == str(created_path)
+        return {'width': 640, 'height': 360, 'duration': 42}
+
     async def _fake_resolve_caption_url(_url):
         return "https://example.com/original"
 
@@ -1239,6 +1276,7 @@ def test_process_video_link_request_sends_video_with_preview(monkeypatch, tmp_pa
     monkeypatch.setattr(main, "OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(main, "download_video_to_file", _fake_download_video_to_file)
     monkeypatch.setattr(main, "compress_video_if_needed", _fake_compress_video_if_needed)
+    monkeypatch.setattr(main, "get_video_send_metadata", _fake_get_video_send_metadata)
     monkeypatch.setattr(main, "resolve_caption_url", _fake_resolve_caption_url)
 
     asyncio.run(
@@ -1254,6 +1292,9 @@ def test_process_video_link_request_sends_video_with_preview(monkeypatch, tmp_pa
     assert len(bot.video_calls) == 1
     assert bot.document_calls == []
     assert bot.video_calls[0]["supports_streaming"] is True
+    assert bot.video_calls[0]["width"] == 640
+    assert bot.video_calls[0]["height"] == 360
+    assert bot.video_calls[0]["duration"] == 42
     assert bot.video_calls[0]["chat_id"] == 1
     assert bot.video_calls[0]["reply_to_message_id"] == 999
     assert status.deleted is True

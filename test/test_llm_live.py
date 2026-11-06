@@ -25,21 +25,12 @@ def test_live_llm_smoke_current_provider_model(request: pytest.FixtureRequest) -
         pytest.skip("ARK_API_KEY is missing for live ark test.")
     if provider == "zan" and (not os.getenv("ZAN_API_KEY") or not os.getenv("ZAN_OPENAI_BASE_URL")):
         pytest.skip("ZAN_API_KEY and ZAN_OPENAI_BASE_URL are required for live zan test.")
-    if provider == "azure" and (not os.getenv("AZURE_OPENAI_API_KEY") or not os.getenv("AZURE_OPENAI_ENDPOINT")):
-        pytest.skip("Azure OpenAI credentials are missing for live azure test.")
-    if provider == "ollama" and not os.getenv("OLLAMA_ENDPOINT"):
-        pytest.skip("OLLAMA_ENDPOINT is missing for live ollama test.")
 
     ai_model.configure_llm(
         provider=provider,
-        azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
-        azure_api_key=os.getenv("AZURE_OPENAI_API_KEY"),
-        azure_deployment=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME") or os.getenv("AZURE_OPENAI_DEPLOYMENT"),
         ark_endpoint=os.getenv("ARK_API_ENDPOINT"),
         ark_api_key=os.getenv("ARK_API_KEY"),
         ark_model=os.getenv("ARK_MODEL"),
-        ollama_endpoint=os.getenv("OLLAMA_ENDPOINT"),
-        ollama_model=os.getenv("OLLAMA_MODEL"),
         request_timeout=45.0,
     )
 

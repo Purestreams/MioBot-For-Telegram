@@ -170,3 +170,61 @@ def test_image_to_text_uses_openai_chat_vision_for_zan(monkeypatch, tmp_path):
     assert captured["payload"]["model"] == "gpt-5.6-luna"
     assert captured["payload"]["messages"][0]["content"][1]["type"] == "image_url"
     assert result == "image text"
+
+
+def test_image_to_text_rejects_unknown_provider(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    image = tmp_path / "sticker.png"
+    image.write_bytes(b"fake-png-bytes")
+
+    fake_settings = SimpleNamespace(provider="azure", request_timeout=12.0)
+    monkeypatch.setattr(image2text, "get_settings", lambda: fake_settings)
+
+    result = asyncio.run(image2text.image_to_text(str(image)))
+
+    assert result is None
+
+
+def test_image_to_text_uses_configured_request_timeout(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    image = tmp_path / "sticker.png"
+    image.write_bytes(b"fake-png-bytes")
+
+    captured = {}
+
+    class _FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "vision result"}}]}
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs):
+            captured["timeout"] = kwargs.get("timeout")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            return _FakeResponse()
+
+    fake_settings = SimpleNamespace(
+        provider=ai_model.LLMProvider.ZAN,
+        zan_api_key="key",
+        zan_endpoint="https://vision.example/v1/chat/completions",
+        zan_model="vision-model",
+        request_timeout=17.5,
+    )
+    monkeypatch.setattr(image2text, "get_settings", lambda: fake_settings)
+    monkeypatch.setattr(image2text.httpx, "AsyncClient", _FakeAsyncClient)
+
+    result = asyncio.run(image2text.image_to_text(str(image)))
+
+    assert result == "vision result"
+    assert captured["timeout"] == 17.5

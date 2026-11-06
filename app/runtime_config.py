@@ -4,9 +4,12 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
+# Order matters: with first-value-wins (setdefault) semantics the first file
+# loaded wins, so the local overrides file loads first. Effective precedence:
+#   process env > runtime.local.env > runtime.env > DEFAULTS
 ENV_FILES = (
-    CONFIG_DIR / "runtime.env",
     CONFIG_DIR / "runtime.local.env",
+    CONFIG_DIR / "runtime.env",
 )
 _BOOTSTRAPPED = False
 
@@ -15,21 +18,20 @@ DEFAULTS = {
     "LLM_PROVIDER": "ark",
     "LLM_ENABLE_THINKING": "0",
     "LLM_LOG_CACHE_HEADERS": "0",
-    "AZURE_OPENAI_API_VERSION": "2024-04-01-preview",
-    "AZURE_OPENAI_DEPLOYMENT_NAME": "gpt-5-mini",
+    "LLM_MAX_CONCURRENCY": "4",
+    "LLM_REQUEST_TIMEOUT": "60",
     "ARK_API_ENDPOINT": "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
     "ARK_MODEL": "doubao-seed-1-8-251228",
     "ARK_VISION_MODEL": "doubao-seed-1-6-251015",
     "ZAN_OPENAI_BASE_URL": "",
     "ZAN_MODEL": "",
     "ZAN_VISION_MODEL": "",
-    "OLLAMA_ENDPOINT": "http://100.69.97.8:11434",
-    "OLLAMA_MODEL": "gpt-oss:20b",
     "TELEGRAM_BOT_USERNAME": "MioooooooooBot",
     "TELEGRAM_ADMIN_USER_IDS": "",
     "DB_FILE": "data/message_history.db",
     "MESSAGE_REVIEW_BACK": "80",
     "RAG_TOP_K": "12",
+    "RAG_VECTOR_CANDIDATE_LIMIT": "50000",
     "PROBE_MESSAGE_REVIEW_BACK": "12",
     "PROMPT_CACHE_ANCHOR_MESSAGES": "12",
     "STICKER_REPLY_ENABLED": "1",
@@ -40,6 +42,7 @@ DEFAULTS = {
     "SUPPORT_STATE_TTL_SECONDS": "600",
     "MEMORY_CANDIDATE_EXTRACTION_ENABLED": "1",
     "MEMORY_CANDIDATE_AUTO_REFRESH_COUNT": "3",
+    "MEMORY_REFRESH_DAILY_LIMIT": "24",
     "EMBED_MODEL": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
 }
 
@@ -76,8 +79,6 @@ def bootstrap_runtime_environment(*, force: bool = False) -> None:
 
     for key, value in DEFAULTS.items():
         os.environ.setdefault(key, value)
-
-    os.environ.setdefault("ARK_ENDPOINT", os.environ["ARK_API_ENDPOINT"])
 
     _BOOTSTRAPPED = True
 

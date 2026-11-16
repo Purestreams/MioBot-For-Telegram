@@ -133,7 +133,7 @@ def test_main_registers_nonblocking_embedding_initializer(monkeypatch):
     assert calls == {
         "register": 1,
         "run_polling": 1,
-        "post_init": main.prepare_embedding_index,
+        "post_init": main._prepare_application,
         "post_shutdown": main._shutdown_shared_browser,
     }
 

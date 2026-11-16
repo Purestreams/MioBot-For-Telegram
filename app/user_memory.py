@@ -828,6 +828,7 @@ async def refresh_group_user_memory(
     *,
     include_today: bool = False,
     force: bool = False,
+    source_id: int | None = None,
 ) -> bool:
     lock = _MEMORY_REFRESH_LOCKS.setdefault(f"chat:{chat_id}:{telegram_user_key}", asyncio.Lock())
     async with lock:
@@ -838,6 +839,7 @@ async def refresh_group_user_memory(
             today=today,
             include_today=include_today,
             force=force,
+            source_id=source_id,
             acquire_quota=lambda: _MEMORY_REFRESH_QUOTA.try_acquire(
                 telegram_user_key, limit=_memory_refresh_daily_limit(), today=today,
             ),

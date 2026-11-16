@@ -59,7 +59,7 @@ from app.reply2message import (
     should_activate_reply,
 )
 from app.rag_embeddings import ensure_fastembed_ready
-from app.long_memory import forget_source, recall_group_memory, should_refresh_soon, wants_history
+from app.long_memory import forget_source, recall_group_memory, resolve_query_time, should_refresh_soon, wants_history
 from app.user_memory import (
     accept_user_memory_candidate,
     audit_user_memory_texts,
@@ -181,8 +181,8 @@ configure_llm(
 TELEGRAM_CAPTION_LIMIT = 1024
 TELEGRAM_TEXT_LIMIT = 4096
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
-_USER_MEMORY_REFRESH_KEYS: set[tuple[int, str]] = set()
-_URGENT_MEMORY_REFRESH_KEYS: set[tuple[int, str]] = set()
+_MEMORY_WORKER_TASK: Optional[asyncio.Task] = None
+_MEMORY_WORKER_WAKE: Optional[asyncio.Event] = None
 AMBIENT_REPLY_COOLDOWN_SECONDS = max(0, get_runtime_int("AMBIENT_REPLY_COOLDOWN_SECONDS", 180))
 SUPPORT_STATE_TTL_SECONDS = max(60, get_runtime_int("SUPPORT_STATE_TTL_SECONDS", 600))
 STICKER_REPLY_RATIO_WINDOW = max(4, get_runtime_int("STICKER_REPLY_RATIO_WINDOW", 20))
@@ -1018,6 +1018,14 @@ async def _load_group_reply_memory_context(
 ) -> list[str]:
     context_lines: list[str] = []
 
+    if not historical_query:
+        try:
+            shared = await recall_group_memory(chat_id, query_text, shared_only=True, historical=False)
+            if shared:
+                context_lines.append("group_shared_facts (conflict means unresolved; attribute claims and do not choose a winner):\n" + "\n".join(shared))
+        except Exception:
+            logger.exception("Failed to recall shared facts for chat %s", chat_id)
+
     try:
         global_memory = await get_global_memory_context(
             chat_id,
@@ -1032,6 +1040,9 @@ async def _load_group_reply_memory_context(
     subjects_by_key = _memory_subjects_by_key(memory_subjects)
     focus_keys = decision.memory_focus or (["sender"] if "sender" in subjects_by_key and decision.should_reply else [])
     for focus_key in focus_keys[:3]:
+        if historical_query:
+            # A current personal fact must not override the requested past state.
+            continue
         subject = subjects_by_key.get(focus_key)
         if not subject:
             continue
@@ -1052,6 +1063,9 @@ async def _load_group_reply_memory_context(
             logger.exception("Failed to read personal memory for %s: %s", telegram_user_key, exc)
     if historical_query:
         try:
+            if period := resolve_query_time(historical_query):
+                context_lines.append(f"group_memory_history: requested period {period.start} through {period.end} (UTC); "
+                                     + ("events during this period" if period.events_only else "state at period end and dated events"))
             events = await recall_group_memory(chat_id, historical_query)
             if events:
                 context_lines.append("group_memory_history:\n" + "\n".join(events))
@@ -2067,6 +2081,7 @@ async def _handle_group_ai_reply_pipeline(
         chat_id,
         query=rag_query,
         cache_anchor_n=PROMPT_CACHE_ANCHOR_MESSAGES,
+        **({"time_range": (period.start, period.end)} if (period := resolve_query_time(historical_query)) else {}),
     )
 
     generated_reply = await generate_group_reply(
@@ -2215,20 +2230,6 @@ def _schedule_background_task(context: Optional[ContextTypes.DEFAULT_TYPE], coro
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
-async def _refresh_user_memory_background(chat_id: int, telegram_user_key: str, *, include_today: bool) -> None:
-    key = (chat_id, telegram_user_key)
-    try:
-        await refresh_group_user_memory(chat_id, telegram_user_key, include_today=include_today)
-        while key in _URGENT_MEMORY_REFRESH_KEYS:
-            _URGENT_MEMORY_REFRESH_KEYS.discard(key)
-            await refresh_group_user_memory(chat_id, telegram_user_key, include_today=True)
-    except Exception:
-        logger.exception("Background memory refresh failed in chat %s for %s", chat_id, telegram_user_key)
-    finally:
-        _USER_MEMORY_REFRESH_KEYS.discard(key)
-        _URGENT_MEMORY_REFRESH_KEYS.discard(key)
-
-
 def _schedule_personal_memory_refresh(
     context: Optional[ContextTypes.DEFAULT_TYPE],
     chat_id: int,
@@ -2236,20 +2237,10 @@ def _schedule_personal_memory_refresh(
     *,
     include_today: bool = False,
 ) -> None:
-    key = (chat_id, telegram_user_key)
-    if key in _USER_MEMORY_REFRESH_KEYS:
-        if include_today:
-            _URGENT_MEMORY_REFRESH_KEYS.add(key)
-        return
-    _USER_MEMORY_REFRESH_KEYS.add(key)
-    _schedule_background_task(
-        context,
-        _refresh_user_memory_background(
-            chat_id=chat_id,
-            telegram_user_key=telegram_user_key,
-            include_today=include_today,
-        ),
-    )
+    # add_message committed the durable job atomically with its source. This
+    # hint only reduces polling delay and is safe to lose during a restart.
+    if _MEMORY_WORKER_WAKE is not None:
+        _MEMORY_WORKER_WAKE.set()
 
 
 async def _process_video_link_request(
@@ -2761,10 +2752,30 @@ def _supervise_webadmin_process(stop_event: threading.Event) -> None:
 
 async def _shutdown_shared_browser(_application: Application) -> None:
     """Close Playwright on the polling loop before PTB closes that loop."""
+    global _MEMORY_WORKER_TASK, _MEMORY_WORKER_WAKE
+    if _MEMORY_WORKER_TASK is not None:
+        _MEMORY_WORKER_TASK.cancel()
+        try:
+            await _MEMORY_WORKER_TASK
+        except asyncio.CancelledError:
+            pass
+        _MEMORY_WORKER_TASK = None
+        _MEMORY_WORKER_WAKE = None
     try:
         await close_shared_browser()
     except Exception:
         logger.exception("Failed to close shared Chromium during shutdown")
+
+
+async def _prepare_application(application: Application) -> None:
+    from app.memory_jobs import run_worker
+
+    global _MEMORY_WORKER_TASK, _MEMORY_WORKER_WAKE
+    await prepare_embedding_index(application)
+    _MEMORY_WORKER_WAKE = asyncio.Event()
+    # PTB waits for Application.create_task jobs before post_shutdown, so the
+    # endless worker is explicitly managed and canceled by our shutdown hook.
+    _MEMORY_WORKER_TASK = asyncio.create_task(run_worker(_MEMORY_WORKER_WAKE), name="memory-refresh-worker")
 
 
 def main() -> None:
@@ -2796,7 +2807,7 @@ def main() -> None:
             .token(TELEGRAM_BOT_KEY)
             .read_timeout(30)
             .write_timeout(30)
-            .post_init(prepare_embedding_index)
+            .post_init(_prepare_application)
             .post_shutdown(_shutdown_shared_browser)
             .build()
         )

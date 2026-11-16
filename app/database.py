@@ -28,7 +28,7 @@ from app.runtime_config import get_runtime_bool, get_runtime_int, get_runtime_va
 DB_FILE = get_runtime_value("DB_FILE")
 logger = logging.getLogger(__name__)
 BOT_HISTORY_USERNAME = "mioo_bot"
-DB_SCHEMA_VERSION = 7
+DB_SCHEMA_VERSION = 8
 DB_SCHEMA_VERSION_KEY = "schema_version"
 _EMBEDDING_VALUE_BYTES = np.dtype(np.float32).itemsize
 _INVALID_EMBEDDING_SHAPE_SQL = "(e.dim IS NOT ? OR typeof(e.embedding) != 'blob' OR length(e.embedding) != ?)"
@@ -622,10 +622,20 @@ def _init_group_memory_tables(db: sqlite3.Connection) -> None:
             chat_id INTEGER NOT NULL,
             telegram_user_key TEXT NOT NULL,
             last_message_id INTEGER NOT NULL,
+            shared_last_message_id INTEGER NOT NULL DEFAULT 0,
+            legacy_last_message_id INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (chat_id, telegram_user_key)
         )
     """)
-    db.execute("""
+    columns = {row[1] for row in db.execute("PRAGMA table_info(group_memory_progress)")}
+    if "shared_last_message_id" not in columns:
+        # Keep the old cursor and records intact. The independent v2 cursor
+        # replays source messages to classify shared facts, never summaries.
+        db.execute("ALTER TABLE group_memory_progress ADD COLUMN shared_last_message_id INTEGER NOT NULL DEFAULT 0")
+    if "legacy_last_message_id" not in columns:
+        db.execute("ALTER TABLE group_memory_progress ADD COLUMN legacy_last_message_id INTEGER NOT NULL DEFAULT 0")
+        db.execute("UPDATE group_memory_progress SET legacy_last_message_id = last_message_id")
+    create_records = """
         CREATE TABLE IF NOT EXISTS group_memory_records (
             id INTEGER PRIMARY KEY,
             chat_id INTEGER NOT NULL,
@@ -638,12 +648,51 @@ def _init_group_memory_tables(db: sqlite3.Connection) -> None:
             source_quote TEXT NOT NULL,
             superseded_by_message_id INTEGER,
             superseded_on TEXT,
-            UNIQUE (chat_id, telegram_user_key, kind, record_key, source_message_id)
+            scope TEXT NOT NULL DEFAULT 'personal' CHECK (scope IN ('personal', 'group')),
+            value TEXT NOT NULL DEFAULT '',
+            legacy INTEGER NOT NULL DEFAULT 0 CHECK (legacy IN (0, 1)),
+            UNIQUE (chat_id, telegram_user_key, scope, kind, record_key, source_message_id)
         )
-    """)
+    """
+    columns = {row[1] for row in db.execute("PRAGMA table_info(group_memory_records)")}
+    if columns and "scope" not in columns:
+        db.execute(create_records.replace("group_memory_records", "group_memory_records_v8"))
+        old_columns = ("id, chat_id, telegram_user_key, kind, record_key, text, occurred_on, "
+                       "source_message_id, source_quote, superseded_by_message_id, superseded_on")
+        db.execute(f"INSERT INTO group_memory_records_v8 ({old_columns}, legacy) SELECT {old_columns}, 1 FROM group_memory_records")
+        db.execute("DROP TABLE group_memory_records")
+        db.execute("ALTER TABLE group_memory_records_v8 RENAME TO group_memory_records")
+    else:
+        db.execute(create_records)
     db.execute("""CREATE INDEX IF NOT EXISTS idx_group_memory_lookup ON group_memory_records
                   (chat_id, kind, telegram_user_key, record_key, superseded_by_message_id)""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_group_memory_source ON group_memory_records (source_message_id)")
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_group_memory_shared ON group_memory_records
+                  (chat_id, scope, kind, record_key, superseded_by_message_id)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS group_memory_jobs (
+        id INTEGER PRIMARY KEY,
+        chat_id INTEGER NOT NULL,
+        telegram_user_key TEXT NOT NULL,
+        source_id INTEGER NOT NULL DEFAULT 0,
+        generation INTEGER NOT NULL DEFAULT 1,
+        priority INTEGER NOT NULL DEFAULT 0,
+        available_at REAL NOT NULL DEFAULT 0,
+        lease_token TEXT,
+        lease_until REAL NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        UNIQUE (chat_id, telegram_user_key, source_id)
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_group_memory_jobs_due ON group_memory_jobs (available_at, lease_until, priority)")
+    # Also discover legacy backlog after an upgrade or interrupted enqueue.
+    # No owner is inferred for old rows that have no Telegram user key.
+    db.execute("""INSERT OR IGNORE INTO group_memory_jobs(chat_id, telegram_user_key)
+        SELECT DISTINCT m.chat_id, m.telegram_user_key FROM messages m
+        LEFT JOIN group_memory_progress p ON p.chat_id = m.chat_id AND p.telegram_user_key = m.telegram_user_key
+        WHERE m.telegram_user_key IS NOT NULL AND m.telegram_user_key != '' AND m.username != ?
+          AND m.id > MIN(COALESCE(p.last_message_id, 0), COALESCE(p.shared_last_message_id, 0))""",
+        (BOT_HISTORY_USERNAME,),
+    )
 
 
 def _backfill_reply_metadata_from_content(db: sqlite3.Connection) -> None:
@@ -1063,6 +1112,11 @@ async def add_message(
                     (int(parent_row[0]), message_id),
                 )
 
+        if telegram_user_key and username != BOT_HISTORY_USERNAME:
+            from app.long_memory import should_refresh_soon
+            from app.memory_jobs import enqueue_message
+
+            await enqueue_message(db, chat_id, telegram_user_key, message_id, urgent=should_refresh_soon(content))
         await db.commit()
 
     # Store local embedding best-effort after committing the message row. This
@@ -1147,6 +1201,7 @@ async def vector_search_messages(
     query: str,
     *,
     top_k: Optional[int] = None,
+    time_range: tuple[str, str] | None = None,
 ) -> list[MessageRow]:
     if not query.strip():
         return []
@@ -1167,6 +1222,9 @@ async def vector_search_messages(
     '''
     query_dim = int(query_metadata.dim)
     params: list[Any] = [chat_id, BOT_HISTORY_USERNAME, query_metadata.signature, query_dim, query_dim * _EMBEDDING_VALUE_BYTES]
+    if time_range:
+        sql += " AND substr(m.timestamp, 1, 10) BETWEEN ? AND ?"
+        params.extend(time_range)
     if candidate_limit > 0:
         # Optional work cap for installations that explicitly set one.
         sql += " ORDER BY e.message_id DESC LIMIT ?"
@@ -1226,6 +1284,7 @@ async def keyword_search_messages(
     query: str,
     *,
     top_k: Optional[int] = None,
+    time_range: tuple[str, str] | None = None,
 ) -> list[MessageRow]:
     terms = history_search_terms(query)
     if not terms:
@@ -1236,6 +1295,8 @@ async def keyword_search_messages(
     limit = max(1, _rag_top_k() if top_k is None else top_k)
     fts_terms = [term for term in terms if len(term) >= 3]
     columns = "m.id, m.chat_id, m.username, m.content, m.timestamp, m.reply_to_username"
+    time_sql = " AND substr(m.timestamp, 1, 10) BETWEEN ? AND ?" if time_range else ""
+    time_params = time_range or ()
 
     async with _connect(db_file) as db:
         rows = []
@@ -1245,9 +1306,10 @@ async def keyword_search_messages(
                 async with db.execute(
                     f"""SELECT {columns} FROM message_search JOIN messages m ON m.id = message_search.rowid
                         WHERE message_search MATCH ? AND m.chat_id = ? AND m.username != ?
+                          {time_sql}
                           AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'message_search_insert')
                         ORDER BY bm25(message_search, 1.0, 0.2, 0.2), m.id DESC LIMIT ?""",
-                    (match, chat_id, BOT_HISTORY_USERNAME, limit),
+                    (match, chat_id, BOT_HISTORY_USERNAME, *time_params, limit),
                 ) as cursor:
                     rows = await cursor.fetchall()
             except sqlite3.OperationalError as exc:
@@ -1263,9 +1325,9 @@ async def keyword_search_messages(
             params = [value for term in terms for value in (term, len(term), term)]
             async with db.execute(
                 f"""SELECT {columns} FROM messages m
-                    WHERE m.chat_id = ? AND m.username != ? AND ({score}) > 0
+                    WHERE m.chat_id = ? AND m.username != ? {time_sql} AND ({score}) > 0
                     ORDER BY ({score}) DESC, m.id DESC LIMIT ?""",
-                (chat_id, BOT_HISTORY_USERNAME, *params, *params, limit),
+                (chat_id, BOT_HISTORY_USERNAME, *time_params, *params, *params, limit),
             ) as cursor:
                 supplemental = [MessageRow(*row) for row in await cursor.fetchall()]
                 return _merge_retrieved_messages([MessageRow(*row) for row in rows], supplemental, top_k=limit)
@@ -1318,6 +1380,7 @@ async def get_prompt_context_parts(
     recent_n: Optional[int] = None,
     retrieved_k: Optional[int] = None,
     cache_anchor_n: int = 0,
+    time_range: tuple[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return context split into recent history and retrieved RAG lines.
 
@@ -1339,11 +1402,11 @@ async def get_prompt_context_parts(
         vector_retrieved: list[MessageRow] = []
         keyword_retrieved: list[MessageRow] = []
         try:
-            vector_retrieved = await vector_search_messages(chat_id, query, top_k=search_k)
+            vector_retrieved = await vector_search_messages(chat_id, query, top_k=search_k, **({"time_range": time_range} if time_range else {}))
         except Exception:
             logger.exception("Vector search failed")
         try:
-            keyword_retrieved = await keyword_search_messages(chat_id, query, top_k=search_k)
+            keyword_retrieved = await keyword_search_messages(chat_id, query, top_k=search_k, **({"time_range": time_range} if time_range else {}))
         except Exception:
             logger.exception("Keyword search failed")
         retrieved = _merge_retrieved_messages(vector_retrieved, keyword_retrieved, top_k=search_k)

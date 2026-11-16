@@ -70,7 +70,7 @@ Group text, photo, and sticker messages converge into the same reply pipeline in
 
 ### Personal Memory
 
-Group replies use facts scoped to the current Telegram chat and user, plus relevant events from the same chat. Each fact version and event has a source message ID and quote. Corrections leave the old version available to historical queries. Legacy summaries and candidates remain accessible to admins and are never injected into group replies.
+Group replies use personal facts scoped to the current Telegram chat and user, shared project/resource facts from that chat, and relevant historical events. Each fact version and event has a source message ID and quote. Shared claims retain their authors; conflicting values are returned as unresolved alternatives. Corrections leave the old version available to historical queries. Legacy summaries and candidates remain accessible to admins and are never injected into group replies.
 
 ### Group-Scoped Global Memory
 
@@ -220,6 +220,7 @@ Support levels drive downstream behavior:
 | `message_embeddings` | One embedding row per message, including model/backend/signature metadata |
 | `sticker_descriptions` | Cached natural-language sticker descriptions and outbound reply metadata |
 | `group_memory_records` / `group_memory_progress` | Scoped events, fact versions, evidence, and checkpoints |
+| `group_memory_jobs` | Durable refresh backlog, priority corrections, retries, and worker leases |
 | `user_memories` | Legacy summary for admin inspection |
 | `user_memory_facts` | Active/archived structured long-term facts with confidence and evidence IDs |
 | `user_memory_candidates` | Pending/accepted/rejected memory candidates extracted from messages |
@@ -244,11 +245,15 @@ The `miobot-rag` CLI exposes health and reindex commands. Health checks detect m
 
 ### Group Long-Term Memory
 
-[app/long_memory.py](app/long_memory.py) processes up to 40 messages per page in the background, scoped to the chat and author. An explicit correction or request to remember can trigger same-day extraction. The daily model-call limit still applies. Records and their checkpoint commit together.
+[app/long_memory.py](app/long_memory.py) processes up to 40 messages per page, scoped to the chat and author. Extraction explicitly separates personal facts from shared projects, resources, and group decisions. Any member can query the latter within that same group without historical keywords. Shared claims keep separate per-author timelines; different current values for the same property are presented with attribution as an unresolved conflict, rather than letting a new speaker silently overwrite another speaker. A matching canonical value from each author resolves that disagreement. Canonical values preserve case, including case-sensitive URL paths. Retrieval ranks relevant properties before expanding their alternative claims; corroborating authors cannot crowd out an opposing value. If the context budget cannot fit every distinct alternative, the returned claims explicitly say alternatives were omitted and remain unresolved.
 
-Facts use a stable subject/property key; a changed value supersedes the previous version on the effective day supported by the source quote. A late report can fill in a historical version without replacing a newer one. Events also need a verifiable quote. Ask the bot about a current fact, or include a date such as `mioo 2026年4月北辰用哪个仓库？` to look up a past version.
+Facts use a stable subject/property key; a changed value from the same author supersedes their previous version on the effective day supported by the source quote. A late report can fill in a historical version without replacing a newer one. Events also need a verifiable quote. Ask about a current fact, an absolute date (`mioo 2026年4月北辰用哪个仓库？`), or a relative period (`上个月`, `三個月前`, `last month`, `上周`, `去年`, `昨天`). Relative periods use the current UTC date, matching stored message dates; an unqualified month/day means its most recent occurrence. State queries use the fact version effective at period end; queries about changes/events return events inside the period. Raw-message keyword and vector search also filter the message timestamp before ranking and limits. Late-reported events remain discoverable through the effective dates of their derived records.
 
-Startup creates a full-text index for existing messages. Without FTS5 trigram support, the bot searches the group's stored messages directly and rebuilds the index when support returns. Events and fact versions are built gradually from source messages when the group is active. Admins can process the next page with `/memory_refresh <user> <chat_id>`. In a private chat, `/memory_forget <chat_id> <telegram_message_id>` deletes the source and its derived group memory; an older fact is not promoted back to current.
+Messages and refresh jobs commit in one SQLite transaction. [app/memory_jobs.py](app/memory_jobs.py) drains the backlog without requiring more chat activity, with 180-second leases, a 120-second attempt timeout, exponential retry delays up to one hour, and hourly retries when quota or the small-batch threshold defers extraction. The existing per-user daily model-call limit still applies. Explicit corrections and requests to remember get a separate priority job for that source; they cannot advance the normal checkpoint past older messages. Leases recover after a crash; generation checks preserve messages arriving during processing.
+
+Schema v8 preserves v7 facts, evidence, version endings, and the original checkpoint. Existing rows remain personal; a separate checkpoint replays authorized original messages to classify shared facts. Within v7's already-processed range, personal records are retained without adding new personal keys; only recorded legacy facts can be reclassified as shared with the same key, claim, and complete original time interval. Known events also retain their original dates. Unrecorded/deduplicated sources may supply shared events but cannot introduce new current shared values. A reclassified personal copy stays in storage for audit while recall uses the shared timeline. Unprocessed source messages and v6 history are extracted normally. Legacy summaries are never promoted, and messages with unknown owners are not guessed. Startup reseeds unfinished work and can be repeated. Startup also creates a full-text index; without FTS5 trigram support it searches the group's raw messages and rebuilds the index when support returns. Admins can process a page with `/memory_refresh <user> <chat_id>`. In a private chat, `/memory_forget <chat_id> <telegram_message_id>` deletes a source and its derived group memory; old fact versions are not promoted back to current, including during the v8 replay.
+
+The synthetic baseline in [test/test_long_memory_regression.py](test/test_long_memory_regression.py), [test/test_memory_jobs.py](test/test_memory_jobs.py), and [test/test_memory_v8_migration.py](test/test_memory_v8_migration.py) covers cross-member recall, cross-group isolation, conflicting authors, dated corrections, Chinese/Cantonese/English relative periods, evidence references, forgetting, interrupted migrations, retries, and lease recovery. It uses fixture model outputs, not a live-model answer-quality score.
 
 ### Memory Admin Tools
 
@@ -790,11 +795,15 @@ RAG query 不只是当前文本。[app/main_helpers.py](app/main_helpers.py) 会
 
 ### 群聊长记忆
 
-[app/long_memory.py](app/long_memory.py) 按群和发言人后台整理消息，每批最多 40 条。明确的纠正或「记住」可以触发当天整理。记录与处理进度一起提交，模型调用仍受每日额度限制。
+[app/long_memory.py](app/long_memory.py) 按群和发言人后台整理消息，每批最多 40 条，明确区分个人事实和群共享的项目、资源与决策。其他群友不必提到「以前」也能查询本群共享事实。共享事实保留各发言人的版本；同一属性存在不同的当前值时，带来源标明冲突，不用较新的发言直接覆盖另一人的说法。各发言人的当前值一致后才解除该冲突。规范值保留大小写，包括区分大小写的 URL 路径。召回先选相关属性，再展开不同说法；多人重复同一值不会挤掉反对项。预算不足以显示全部不同值时，会明确标注遗漏，仍保留未确认状态。
 
-事实使用稳定的「主体.属性」键。原消息引文明确支持生效日期时，新值按该日期替代旧值；晚到的补记可以补全历史版本，不会覆盖已知的较新版本。事件也需提供可核验的引文。可以在群里问现状，也可以带日期追问当时的版本，例如 `mioo 2026年4月北辰用哪个仓库？`。
+事实使用稳定的「主体.属性」键。同一发言人的新值按引文支持的生效日期替代旧值；晚到的补记可以补全历史，不会覆盖已知较新的版本。事件也需提供可核验的引文。除了 `mioo 2026年4月北辰用哪个仓库？`，还支持「上个月」「三個月前」「last month」「上周」「去年」「昨天」。相对日期按当前 UTC 日期解析，与原消息日期一致；省略年份的月日采用最近一次。问当时状态时使用区间末仍生效的版本；问发生过什么变化时只召回区间内事件。原消息的关键词与向量检索也先按消息日期过滤，再排名、限量；晚到补报仍可通过派生记录的生效日期查到。
 
-启动时会为旧消息建立全文索引。不支持 FTS5 trigram 时直接检索本群的原消息，恢复支持后会重建索引。事件与事实版本在群里有活动时从原消息分批整理。管理员可在私聊用 `/memory_refresh <user> <chat_id>` 处理下一批；`/memory_forget <chat_id> <telegram_message_id>` 移除该来源及其派生记忆。删除纠正来源不会把旧版本恢复为当前事实。
+原消息与刷新任务在同一 SQLite 事务中提交。[app/memory_jobs.py](app/memory_jobs.py) 持续处理积压，不依赖新发言；任务租约为 180 秒，单次尝试限时 120 秒，失败按指数退避至最多一小时，额度或当天小批量限制导致延后时每小时重试。模型调用仍受原有每用户每日额度限制。明确纠正或「记住」会为该来源建立优先任务，不会跳过普通历史进度。进程崩溃后可在租约到期时重新领取，处理期间到达的新消息也不会被误删。
+
+v8 迁移保留 v7 的事实、引文、版本结束信息及原进度，旧记录仍归个人作用域；新增进度从授权的原消息重放，重新识别群共享事实。v7 已处理范围内，保留原个人记录，不增加改名的个人属性；只有留有记录的事实能沿原键、原结论和完整生效区间转为共享，已知事件也保留原日期。未留记录或已去重的来源可补共享事件，不能凭重放产生新的共享现状。已重新分类的个人副本保留作审计，召回统一使用共享时间线。尚未处理的原消息及 v6 历史仍正常提取。旧摘要不会自动转成共享事实，缺少作者的旧消息不猜测归属。启动会补齐待处理任务，迁移可重复执行。全文索引仍支持 FTS5 缺失时的本群内回退。管理员可用 `/memory_refresh <user> <chat_id>` 处理下一批；`/memory_forget <chat_id> <telegram_message_id>` 移除来源及派生记忆，迁移重放也会保留已知的版本结束信息。
+
+合成回归基线位于 [test/test_long_memory_regression.py](test/test_long_memory_regression.py)、[test/test_memory_jobs.py](test/test_memory_jobs.py) 和 [test/test_memory_v8_migration.py](test/test_memory_v8_migration.py)，覆盖跨成员查询、跨群隔离、多人冲突、时间版本、中粤英相对日期、来源、遗忘、中断迁移、重试和租约恢复。模型输出使用固定 fixture，验证的是存储与召回行为，并非线上模型答题分数。
 
 ### 记忆管理员工具
 

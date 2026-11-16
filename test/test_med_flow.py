@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -95,19 +96,64 @@ def test_generate_jpg_from_med_json_can_raise_render_error(monkeypatch):
         asyncio.run(med.generate_jpg_from_med_json({"k": "v"}, "out.jpg", raise_on_failure=True))
 
 
-def test_generate_jpg_from_med_json_returns_jpg_path(monkeypatch):
+@pytest.mark.parametrize("output_jpg", ["out.jpg", None])
+def test_generate_jpg_from_med_json_returns_jpg_path(monkeypatch, tmp_path, output_jpg):
+    monkeypatch.chdir(tmp_path)
+
     async def fake_generate_pdf(json_input, output_pdf=None):
-        return "x.pdf"
+        output_pdf.write_bytes(b"test PDF")
+        return output_pdf
 
     async def fake_generate_jpg(pdf_path, jpg_output=None, quality=30, ppi=150):
-        assert pdf_path == "x.pdf"
-        return "x.jpg"
+        assert pdf_path.exists()
+        result = Path(jpg_output)
+        result.parent.mkdir(exist_ok=True)
+        result.write_bytes(b"test JPG")
+        return result
 
     monkeypatch.setattr(med, "generate_pdf", fake_generate_pdf)
     monkeypatch.setattr(med, "generate_jpg", fake_generate_jpg)
 
-    out = asyncio.run(med.generate_jpg_from_med_json({"k": "v"}, "out.jpg"))
-    assert out == "x.jpg"
+    out = asyncio.run(med.generate_jpg_from_med_json({"k": "v"}, output_jpg))
+    assert out.read_bytes() == b"test JPG"
+    if output_jpg is None:
+        assert out.parent == Path("output")
+        assert out.match("prescription_*.jpg")
+    else:
+        assert out == Path(output_jpg)
+
+
+@pytest.mark.parametrize("raise_on_failure", [False, True])
+def test_generate_jpg_from_med_json_removes_pdf_when_render_fails(monkeypatch, tmp_path, raise_on_failure):
+    captured = {}
+
+    async def fake_generate_pdf(json_input, output_pdf=None):
+        assert output_pdf is not None
+        captured["pdf_path"] = output_pdf
+        output_pdf.write_bytes(b"test PDF")
+        return output_pdf
+
+    class FailingDocument:
+        def __init__(self, path):
+            captured["handle"] = Path(path).open("rb")
+
+        def get_page(self, index):
+            raise RuntimeError("test rendering error")
+
+        def close(self):
+            captured["handle"].close()
+
+    monkeypatch.setattr(med, "generate_pdf", fake_generate_pdf)
+    monkeypatch.setattr(med, "pdfium", SimpleNamespace(PdfDocument=FailingDocument))
+    render = med.generate_jpg_from_med_json({}, tmp_path / "out.jpg", raise_on_failure=raise_on_failure)
+    if raise_on_failure:
+        with pytest.raises(med.MedRenderError, match="JPG conversion failed"):
+            asyncio.run(render)
+    else:
+        assert asyncio.run(render) is False
+
+    assert captured["handle"].closed
+    assert not captured["pdf_path"].parent.exists()
 
 
 def test_latex_resource_exists_returns_true_when_kpsewhich_missing(monkeypatch):

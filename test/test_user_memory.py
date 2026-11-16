@@ -132,6 +132,71 @@ def test_refresh_user_memory_marks_day_even_without_messages(monkeypatch, tmp_pa
     assert row.last_refreshed_date == "2026-04-27"
 
 
+@pytest.mark.parametrize("existing_summary", ["earlier summary", ""])
+def test_memory_refresh_resumes_same_timestamp_backlog(monkeypatch, tmp_path, existing_summary):
+    db_path = tmp_path / "memory_backlog.db"
+    monkeypatch.setenv("DB_FILE", str(db_path))
+    monkeypatch.setattr(database, "DB_FILE", str(db_path))
+    monkeypatch.setattr(user_memory, "_MEMORY_REFRESH_QUOTA", user_memory._DailyMemoryRefreshQuota())
+    monkeypatch.setattr(user_memory, "_memory_refresh_daily_limit", lambda: 2)
+    database.init_db()
+    key = "tg_user:backlog"
+    timestamp = "2026-04-27 10:00:00"
+    with sqlite3.connect(db_path) as db:
+        # Insert today's message first so its ID is below the historical cursor.
+        db.execute(
+            "INSERT INTO messages (chat_id, username, content, timestamp, telegram_user_key) "
+            "VALUES (10, 'User', 'today', '2026-04-28 00:00:00', ?)",
+            (key,),
+        )
+        db.executemany(
+            "INSERT INTO messages (chat_id, username, content, timestamp, telegram_user_key) "
+            "VALUES (10, 'User', ?, ?, ?)",
+            [(f"history {index}", timestamp, key) for index in range(201)],
+        )
+
+    prompts = []
+
+    async def fake_completion(*, messages, **kwargs):
+        prompts.append(messages[1]["content"])
+        return '{"memory_text": "summary", "facts": [], "archive_fact_ids": []}'
+
+    monkeypatch.setattr(user_memory, "chat_completion_text", fake_completion)
+
+    async def run():
+        await database.upsert_user_memory(
+            key, latest_display_name="User", memory_text=existing_summary, last_refreshed_date="2026-04-26",
+        )
+        today = dt.date(2026, 4, 28)
+
+        async def refresh(day=today):
+            return await user_memory.refresh_user_memory_if_due(
+                telegram_user_key=key, latest_display_name="User", today_utc=day,
+            )
+
+        assert await refresh() == "summary"
+        partial = await database.get_user_memory(key)
+        assert partial.message_cursor == (timestamp, 201)
+        assert partial.last_refreshed_date == ("2026-04-26" if existing_summary else None)
+
+        assert await refresh() == "summary"
+        complete = await database.get_user_memory(key)
+        assert complete.message_cursor is None
+        assert complete.last_refreshed_date == "2026-04-27"
+        assert await refresh() == "summary"
+        assert len(prompts) == 2
+        assert await refresh(today + dt.timedelta(days=1)) == "summary"
+
+    asyncio.run(run())
+    assert prompts[0].count("[message_id:") == 200
+    assert "[message_id:201]" in prompts[0]
+    assert "[message_id:202]" not in prompts[0]
+    assert prompts[1].count("[message_id:") == 1
+    assert "[message_id:202]" in prompts[1]
+    assert "[message_id:1]" not in prompts[1]
+    assert "[message_id:1]" in prompts[2]
+
+
 def test_refresh_user_memory_bootstraps_empty_memory_from_all_history(monkeypatch, tmp_path):
     db_path = tmp_path / "user_memory_bootstrap.db"
     monkeypatch.setenv("DB_FILE", str(db_path))
@@ -547,6 +612,46 @@ def test_refresh_user_memory_consolidates_pending_candidates_and_archives(monkey
     assert len(candidates) == 1
 
 
+def test_memory_refresh_archives_only_visible_facts_for_current_user(monkeypatch, tmp_path):
+    db_path = tmp_path / "memory_scope.db"
+    monkeypatch.setenv("DB_FILE", str(db_path))
+    monkeypatch.setattr(database, "DB_FILE", str(db_path))
+    database.init_db()
+    owner, other = "tg_user:owner", "tg_user:other"
+    monkeypatch.setattr(user_memory, "get_user_messages_for_memory", _async_rows)
+
+    async def run():
+        await database.upsert_user_memory_facts(
+            owner, [{"type": "note", "text": f"Fact {i}", "confidence": 0.8} for i in range(13)],
+        )
+        await database.upsert_user_memory_facts(
+            other, [{"type": "note", "text": "Other fact", "confidence": 0.8}],
+        )
+        original = await database.get_user_memory_facts(owner, limit=20)
+        shown = await database.get_user_memory_facts(owner, limit=12)
+        visible_id = shown[0].id
+        hidden_id, = {fact.id for fact in original} - {fact.id for fact in shown}
+        other_id = (await database.get_user_memory_facts(other))[0].id
+
+        # Exercise the storage boundary separately from the prompt's allowlist.
+        assert await database.archive_user_memory_facts(owner, [other_id]) == 0
+
+        async def completion(**kwargs):
+            return json.dumps({
+                "memory_text": "summary",
+                "archive_fact_ids": [visible_id, hidden_id, other_id],
+            })
+
+        monkeypatch.setattr(user_memory, "chat_completion_text", completion)
+        await user_memory.refresh_user_memory_if_due(telegram_user_key=owner, latest_display_name="User", force=True)
+
+        remaining = await database.get_user_memory_facts(owner, limit=20)
+        assert {fact.id for fact in remaining} == {fact.id for fact in original} - {visible_id}
+        assert [fact.id for fact in await database.get_user_memory_facts(other)] == [other_id]
+
+    asyncio.run(run())
+
+
 def test_daily_memory_refresh_quota_bounds_llm_calls(monkeypatch):
     from app import user_memory
 
@@ -622,7 +727,7 @@ def test_daily_memory_refresh_quota_bounds_llm_calls(monkeypatch):
     ("candidates", sqlite3.OperationalError),
     ("cancelled", asyncio.CancelledError),
 ])
-def test_failed_memory_refresh_does_not_consume_daily_quota(monkeypatch, failure_stage, error_type):
+def test_failed_memory_refresh_consumes_daily_quota(monkeypatch, failure_stage, error_type):
     from app import user_memory
 
     monkeypatch.setattr(user_memory, "_MEMORY_REFRESH_QUOTA", user_memory._DailyMemoryRefreshQuota())
@@ -687,7 +792,5 @@ def test_failed_memory_refresh_does_not_consume_daily_quota(monkeypatch, failure
         with pytest.raises(error_type):
             refresh()
 
-    assert refresh() == "summary"
-    # Only the completed refresh uses the single daily slot.
     assert refresh() == "old summary"
-    assert calls["count"] == 2
+    assert calls["count"] == 1

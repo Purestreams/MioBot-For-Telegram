@@ -350,7 +350,7 @@ def test_group_reply_pipeline_uses_cached_memory_and_schedules_refresh(monkeypat
     captured = {"additional_context": [], "probe": 0, "generate": 0, "scheduled": None}
 
     async def fake_add_message(*, chat_id, username, content, **kwargs):
-        return None
+        return 1
 
     async def fake_get_prompt_context_parts(chat_id, query, recent_n=None, retrieved_k=None, cache_anchor_n=0):
         return ["[t] UserA @user_a: mioo help"], []
@@ -366,10 +366,11 @@ def test_group_reply_pipeline_uses_cached_memory_and_schedules_refresh(monkeypat
 
     async def fake_get_personal_memory_context(telegram_user_key, **kwargs):
         assert telegram_user_key == "tg_user:10101"
+        assert kwargs["chat_id"] == update.effective_chat.id
         return "structured_facts:\n- [preference] likes direct fixes"
 
-    def fake_schedule_personal_memory_refresh(context, telegram_user_key, latest_display_name):
-        captured["scheduled"] = (context, telegram_user_key, latest_display_name)
+    def fake_schedule_personal_memory_refresh(context, chat_id, telegram_user_key, *, include_today):
+        captured["scheduled"] = (context, chat_id, telegram_user_key, include_today)
 
     monkeypatch.setattr(main, "add_message", fake_add_message)
     monkeypatch.setattr(main, "get_prompt_context_parts", fake_get_prompt_context_parts)
@@ -384,7 +385,7 @@ def test_group_reply_pipeline_uses_cached_memory_and_schedules_refresh(monkeypat
     assert captured["probe"] == 0
     assert captured["generate"] == 1
     assert any("user_personal_memory:" in line for line in captured["additional_context"])
-    assert captured["scheduled"] == (None, "tg_user:10101", "UserA @user_a")
+    assert captured["scheduled"] == (None, update.effective_chat.id, "tg_user:10101", False)
     assert update.message.replies == ["来了"]
 
 

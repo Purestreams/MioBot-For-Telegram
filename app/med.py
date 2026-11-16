@@ -14,6 +14,7 @@ import re
 import sys
 import tempfile
 import shutil
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 import random
@@ -631,15 +632,11 @@ async def generate_jpg(pdf_path, jpg_output=None, *, quality=30, ppi=150):
     async def _render_first_page() -> bool:
         def _render() -> bool:
             try:
-                doc = pdfium.PdfDocument(str(src_path))
-                page = doc.get_page(0)
-                scale = max(ppi / 72, 1)
-                bitmap = page.render(scale=scale)
-                image = bitmap.to_pil()
-                image = image.convert('RGB')
-                image.save(output_path, format='JPEG', quality=quality, optimize=True, dpi=(ppi, ppi))
-                page.close()
-                doc.close()
+                with closing(pdfium.PdfDocument(str(src_path))) as doc, closing(doc.get_page(0)) as page:
+                    scale = max(ppi / 72, 1)
+                    with closing(page.render(scale=scale)) as bitmap:
+                        image = bitmap.to_pil().convert('RGB')
+                        image.save(output_path, format='JPEG', quality=quality, optimize=True, dpi=(ppi, ppi))
                 return True
             except Exception as exc:  # pragma: no cover - error path logging
                 logger.error("Error converting PDF to JPG: %s", exc)
@@ -674,18 +671,21 @@ async def generate_jpg_from_med_json(
         *,
         raise_on_failure: bool = False,
     ):
-    generate_pdf_path = await generate_pdf(json_input, None)
-    logger.info("Generated PDF path: %s", generate_pdf_path)
-    if not generate_pdf_path:
-        if raise_on_failure:
-            raise MedRenderError(
-                "PDF generation failed. Check that xelatex, xeCJK, pst-barcode, Fandol fonts, and the MED fields are valid."
-            )
-        return False
-    jpg_path = await generate_jpg(generate_pdf_path, output_jpg)
-    if not jpg_path and raise_on_failure:
-        raise MedRenderError("JPG conversion failed. Check that pypdfium2 is installed and the output path is writable.")
-    return jpg_path
+    if output_jpg is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_jpg = Path("output") / f"prescription_{timestamp}.jpg"
+    with tempfile.TemporaryDirectory(prefix="miobot-med-") as tmpdir:
+        pdf_path = await generate_pdf(json_input, Path(tmpdir) / "prescription.pdf")
+        if not pdf_path:
+            if raise_on_failure:
+                raise MedRenderError(
+                    "PDF generation failed. Check that xelatex, xeCJK, pst-barcode, Fandol fonts, and the MED fields are valid."
+                )
+            return False
+        jpg_path = await generate_jpg(pdf_path, output_jpg)
+        if not jpg_path and raise_on_failure:
+            raise MedRenderError("JPG conversion failed. Check that pypdfium2 is installed and the output path is writable.")
+        return jpg_path
 
     
 

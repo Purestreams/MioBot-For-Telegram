@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 import main
+from app.database import UserMemoryRow
 
 
 class _FakeMessage:
@@ -252,13 +253,41 @@ def test_memory_admin_refresh_forces_refresh(monkeypatch):
     assert "Memory refresh finished" in update.message.replies[1]
 
 
-def test_memory_admin_set_replaces_summary(monkeypatch):
+def test_group_memory_admin_refresh_and_forget_require_explicit_group(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ADMIN_USER_IDS", "42")
+    called = []
+
+    async def refresh(chat_id, user_key, *, force):
+        called.append(("refresh", chat_id, user_key, force))
+        return True
+
+    async def forget(chat_id, message_id):
+        called.append(("forget", chat_id, message_id))
+        return 1
+
+    monkeypatch.setattr(main, "refresh_group_user_memory", refresh)
+    monkeypatch.setattr(main, "forget_source", forget)
+
+    async def run():
+        allowed = _update()
+        await main.handle_memory_admin_refresh(allowed, _context(["1", "-100"]))
+        await main.handle_memory_admin_forget_source(_update(user_id=999), _context(["-100", "15"]))
+        await main.handle_memory_admin_forget_source(allowed, _context(["invalid", "15"]))
+        await main.handle_memory_admin_forget_source(allowed, _context(["-100", "15"]))
+
+    asyncio.run(run())
+    assert called == [("refresh", -100, "tg_user:1", True), ("forget", -100, 15)]
+
+
+def test_memory_admin_set_replaces_summary_and_keeps_refresh_progress(monkeypatch):
     monkeypatch.setenv("TELEGRAM_ADMIN_USER_IDS", "999")
     update = _update(user_id=999, username="Natsume_Mio")
     captured = {}
 
     async def fake_get_user_memory(telegram_user_key):
-        return SimpleNamespace(latest_display_name="Alice @alice", last_refreshed_date="2026-04-29")
+        return UserMemoryRow(
+            telegram_user_key, "Alice @alice", "old summary", "2026-04-29", ("2026-04-30 10:00:00", 200),
+        )
 
     async def fake_get_latest_display_name_for_user(telegram_user_key):
         return "Alice @alice"
@@ -278,6 +307,7 @@ def test_memory_admin_set_replaces_summary(monkeypatch):
         "latest_display_name": "Alice @alice",
         "memory_text": "Prefers direct answers",
         "last_refreshed_date": "2026-04-29",
+        "message_cursor": ("2026-04-30 10:00:00", 200),
     }
     assert "Memory summary updated" in update.message.replies[0]
 

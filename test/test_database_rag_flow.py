@@ -191,6 +191,35 @@ def test_get_prompt_context_parts_excludes_bot_replies_from_rag(monkeypatch):
     assert all("old emergency script" not in line for line in rag)
 
 
+@pytest.mark.parametrize("failing_search", ["vector", "keyword"])
+def test_get_prompt_context_uses_other_search_when_one_fails(monkeypatch, failing_search):
+    monkeypatch.setenv("RAG_ENABLED", "1")
+    hit = database.MessageRow(1, 7, "Alice", "older matching history", "2026-08-01")
+    recent = database.MessageRow(2, 7, "Bob", "recent context", "2026-08-02")
+
+    async def no_oldest(chat_id, limit):
+        return []
+
+    async def get_recent(chat_id, limit):
+        return [recent]
+
+    async def fail(chat_id, query, top_k):
+        raise RuntimeError("search unavailable")
+
+    async def fallback(chat_id, query, top_k):
+        assert top_k > 0
+        return [hit]
+
+    monkeypatch.setattr(database, "get_oldest_messages", no_oldest)
+    monkeypatch.setattr(database, "get_recent_messages", get_recent)
+    monkeypatch.setattr(database, "vector_search_messages", fail if failing_search == "vector" else fallback)
+    monkeypatch.setattr(database, "keyword_search_messages", fail if failing_search == "keyword" else fallback)
+
+    _, retrieved = asyncio.run(database.get_prompt_context_parts(7, "matching history", recent_n=1, retrieved_k=1))
+    assert len(retrieved) == 1
+    assert "older matching history" in retrieved[0]
+
+
 def test_get_embedding_health_report_flags_signature_drift(monkeypatch, tmp_path):
     db_path = tmp_path / "health.db"
     monkeypatch.setenv("DB_FILE", str(db_path))

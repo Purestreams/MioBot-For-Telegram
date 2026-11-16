@@ -177,12 +177,13 @@ def test_stop_reply_regex_requires_a_full_shutdown_phrase():
     assert not main._STOP_REPLY_RE.search("别吵架了谢谢")
 
 
-def test_history_query_regex_covers_recent_and_english_cues():
-    assert main._HISTORY_QUERY_RE.search("小小宫刚才说的链接是哪个")
-    assert main._HISTORY_QUERY_RE.search("你说过那个项目")
-    assert main._HISTORY_QUERY_RE.search("remember last time")
-    assert main._HISTORY_QUERY_RE.search("what did I say")
-    assert not main._HISTORY_QUERY_RE.search("mioo look here")
+def test_history_query_covers_chinese_english_and_date_cues():
+    assert main.wants_history("小小宫刚才说的链接是哪个")
+    assert main.wants_history("你说过那个项目")
+    assert main.wants_history("remember last time")
+    assert main.wants_history("what did I say")
+    assert main.wants_history("北辰 4 月 5 日改成了什么")
+    assert not main.wants_history("mioo look here")
 
 
 def test_is_reply_to_this_bot_matches_username_case_insensitively():
@@ -1441,6 +1442,7 @@ def test_handle_text_for_youtube_or_group_limits_links_per_message(monkeypatch):
     asyncio.run(main.handle_text_for_youtube_or_group(update, SimpleNamespace(bot=SimpleNamespace())))
 
     assert scheduled["video_urls"] == ["https://x.com/user/status/123"]
+    assert scheduled["delete_source_message"] is False
     assert message.replies[0] == "Processing the first 1 of 2 supported links."
 
 

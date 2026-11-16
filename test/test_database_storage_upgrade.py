@@ -46,6 +46,26 @@ def test_init_db_is_idempotent_and_stamps_current_version(db_env):
     assert "idx_messages_chat_id" in indexes
 
 
+def test_init_db_adds_memory_cursor_to_existing_table(db_env):
+    with sqlite3.connect(db_env) as db:
+        db.execute("""
+            CREATE TABLE user_memories (
+                telegram_user_key TEXT PRIMARY KEY,
+                latest_display_name TEXT NOT NULL,
+                memory_text TEXT NOT NULL,
+                last_refreshed_date TEXT,
+                updated_at DATETIME
+            )
+        """)
+        db.execute("INSERT INTO user_memories VALUES ('tg_user:1', 'User', 'legacy summary', '2026-04-26', NULL)")
+
+    database.init_db()
+    database.init_db()
+    row = asyncio.run(database.get_user_memory("tg_user:1"))
+    assert row is not None
+    assert (row.memory_text, row.last_refreshed_date, row.message_cursor) == ("legacy summary", "2026-04-26", None)
+
+
 def test_reply_backfill_runs_once_and_marks_completion(db_env):
     # Simulate a legacy database whose reply targets live inside content.
     with sqlite3.connect(db_env) as db:
@@ -189,6 +209,49 @@ def test_vector_search_limit_ignores_drifted_signatures(db_env, monkeypatch):
     rows = asyncio.run(database.vector_search_messages(7, "cats"))
 
     assert [row.content for row in rows] == ["current cats"]
+
+
+def test_invalid_embeddings_do_not_displace_valid_vectors_and_can_be_reindexed(db_env, monkeypatch):
+    monkeypatch.setenv("RAG_ENABLED", "1")
+    monkeypatch.setenv("RAG_VECTOR_CANDIDATE_LIMIT", "1")
+    database.init_db()
+    metadata = EmbeddingMetadata(backend="test", model="test-model", dim=2, signature="test:2")
+    vector = np.array([1.0, 0.0], dtype=np.float32)
+    selected_texts = []
+
+    async def runtime_metadata():
+        return metadata
+
+    async def reembed(texts):
+        selected_texts.extend(texts)
+        return [vector] * len(texts), metadata
+
+    monkeypatch.setattr(database, "get_runtime_embedding_metadata", runtime_metadata)
+    monkeypatch.setattr(database, "embed_texts_with_metadata", reembed)
+
+    async def run():
+        for group, content in (
+            (7, "valid"), (7, "short blob"), (7, "bad dimension"), (7, "wrong type"), (8, "other group"),
+        ):
+            await database.add_message(group, "u", content)
+        with sqlite3.connect(db_env) as db:
+            db.execute("UPDATE message_embeddings SET embedding = X'00000000' WHERE message_id IN (2, 5)")
+            db.execute("UPDATE message_embeddings SET dim = 3 WHERE message_id = 3")
+            db.execute("UPDATE message_embeddings SET embedding = '12345678' WHERE message_id = 4")
+            db.execute("UPDATE message_embeddings SET dim = 'bad' WHERE message_id = 5")
+
+        assert [row.content for row in await database.vector_search_messages(7, "cats")] == ["valid"]
+        health = await database.get_embedding_health_report()
+        assert health["needs_reindex"] is True
+        assert health["invalid_embeddings"] == 4
+
+        assert (await database.reindex_message_embeddings(chat_id=7))["reindexed"] == 3
+        assert selected_texts == ["u: short blob", "u: bad dimension", "u: wrong type"]
+        assert (await database.get_embedding_health_report())["invalid_embeddings"] == 1
+        assert (await database.reindex_message_embeddings())["reindexed"] == 1
+        assert (await database.get_embedding_health_report())["needs_reindex"] is False
+
+    asyncio.run(run())
 
 
 def test_reindex_pages_without_holding_the_read_connection(db_env, monkeypatch):

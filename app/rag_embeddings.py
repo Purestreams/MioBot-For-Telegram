@@ -171,7 +171,6 @@ def pack_embedding(vec: np.ndarray) -> tuple[bytes, int]:
 def unpack_embedding(blob: bytes, dim: int) -> np.ndarray:
     """Deserialize bytes + dim to a float32 numpy vector."""
     arr = np.frombuffer(blob, dtype=np.float32)
-    if dim and arr.shape[0] != dim:
-        # If dim mismatches, trust actual buffer length.
-        return arr.astype(np.float32, copy=False)
-    return arr.astype(np.float32, copy=False)
+    if arr.shape != (dim,):
+        raise ValueError(f"Expected {dim} embedding values, got {arr.size}")
+    return arr

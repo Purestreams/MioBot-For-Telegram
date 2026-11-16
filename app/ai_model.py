@@ -28,11 +28,14 @@ import argparse
 import asyncio
 import json
 import logging
+import sqlite3
+import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
 import httpx
+from app.database import add_llm_token_usage
 from app.runtime_config import (
   get_ark_chat_completions_endpoint,
   get_runtime_bool,
@@ -236,6 +239,34 @@ def _log_cache_metadata(provider: LLMProvider, response: Any, data: Dict[str, An
   logger.info("LLM cache telemetry provider=%s headers=%s usage=%s", provider.value, cache_headers, cache_usage or {})
 
 
+async def record_response_token_usage(data: Any) -> None:
+  """Record provider-reported tokens from Chat Completions or Responses."""
+  usage = data.get("usage") if isinstance(data, dict) else None
+  if not isinstance(usage, dict):
+    return
+
+  def valid_count(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+  total = usage.get("total_tokens")
+  if not valid_count(total):
+    for input_key, output_key in (("prompt_tokens", "completion_tokens"), ("input_tokens", "output_tokens")):
+      input_tokens, output_tokens = usage.get(input_key), usage.get(output_key)
+      if valid_count(input_tokens) and valid_count(output_tokens):
+        total = input_tokens + output_tokens
+        break
+    else:
+      return
+
+  if total == 0:
+    return
+  try:
+    await add_llm_token_usage(total, recorded_at=int(time.time()))
+  except (OSError, OverflowError, sqlite3.Error):
+    # A statistics write failure must not discard an otherwise usable response.
+    logger.warning("Could not record LLM token usage", exc_info=True)
+
+
 async def chat_completion(
   *,
   messages: List[Dict[str, Any]],
@@ -348,6 +379,7 @@ async def _chat_completion_openai_compatible(
 
   response.raise_for_status()
   data = response.json()
+  await record_response_token_usage(data)
   _log_cache_metadata(provider, response, data)
   content = ""
   try:

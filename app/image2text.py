@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import httpx
-from app.ai_model import LLMProvider, _llm_semaphore, get_settings
+from app.ai_model import LLMProvider, _llm_semaphore, get_settings, record_response_token_usage
 from app.runtime_config import get_ark_responses_endpoint, get_runtime_value
 
 logger = logging.getLogger(__name__)
@@ -301,6 +301,7 @@ async def image_to_text(
         else:
             async with semaphore:
                 data = await _post_vision()
+        await record_response_token_usage(data)
         extracted = extract_text(data)
         return extracted or None
     except Exception as e:

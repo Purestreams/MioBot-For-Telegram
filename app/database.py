@@ -3,11 +3,13 @@ import asyncio
 import aiosqlite
 import contextlib
 import datetime
+import heapq
 import json
 import sqlite3
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
@@ -26,10 +28,19 @@ from app.runtime_config import get_runtime_bool, get_runtime_int, get_runtime_va
 DB_FILE = get_runtime_value("DB_FILE")
 logger = logging.getLogger(__name__)
 BOT_HISTORY_USERNAME = "mioo_bot"
-DB_SCHEMA_VERSION = 4
+DB_SCHEMA_VERSION = 7
 DB_SCHEMA_VERSION_KEY = "schema_version"
+_EMBEDDING_VALUE_BYTES = np.dtype(np.float32).itemsize
+_INVALID_EMBEDDING_SHAPE_SQL = "(e.dim IS NOT ? OR typeof(e.embedding) != 'blob' OR length(e.embedding) != ?)"
 REPLY_BACKFILL_MARKER_KEY = "reply_backfill_done"
 SQLITE_BUSY_TIMEOUT_MS = 5000
+
+LLM_TOKEN_WINDOWS = (
+    ("5m", 5 * 60),
+    ("1h", 60 * 60),
+    ("7d", 7 * 24 * 60 * 60),
+    ("30d", 30 * 24 * 60 * 60),
+)
 
 
 def _db_file_path() -> str:
@@ -73,10 +84,6 @@ def _message_review_back() -> int:
     return _get_env_int("MESSAGE_REVIEW_BACK", 80)
 
 
-def _rag_keyword_scan_back() -> int:
-    return _get_env_int("RAG_KEYWORD_SCAN_BACK", 500)
-
-
 def _recent_context_max_chars() -> int:
     return _get_env_int("RECENT_CONTEXT_MAX_CHARS", 12000)
 
@@ -87,7 +94,7 @@ def _rag_context_max_chars() -> int:
 
 def _rag_vector_candidate_limit() -> int:
     """Upper bound on embedding rows loaded per vector search (0 = unlimited)."""
-    return _get_env_int("RAG_VECTOR_CANDIDATE_LIMIT", 50000)
+    return _get_env_int("RAG_VECTOR_CANDIDATE_LIMIT", 0)
 
 
 @dataclass(frozen=True)
@@ -123,6 +130,7 @@ class UserMemoryRow:
     latest_display_name: str
     memory_text: str
     last_refreshed_date: Optional[str] = None
+    message_cursor: Optional[tuple[str, int]] = None
 
 
 @dataclass(frozen=True)
@@ -547,6 +555,95 @@ def _migrate_messages_table(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS idx_messages_reply_db ON messages (reply_to_db_message_id)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_date ON messages (telegram_user_key, timestamp)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages (chat_id, id)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_user ON messages (chat_id, telegram_user_key, id)")
+
+
+_MESSAGE_SEARCH_TRIGGER_NAMES = ("message_search_insert", "message_search_delete", "message_search_update")
+
+
+def _fts5_unavailable(exc: sqlite3.OperationalError) -> bool:
+    return any(reason in str(exc) for reason in ("no such module: fts5", "no such tokenizer: trigram"))
+
+
+def _probe_message_search(db: sqlite3.Connection) -> None:
+    # IF NOT EXISTS on an existing virtual table does not load its module.
+    db.execute(
+        "EXPLAIN QUERY PLAN SELECT rowid FROM message_search WHERE message_search MATCH ?",
+        ('"probe"',),
+    ).fetchall()
+
+
+def _init_message_search(db: sqlite3.Connection) -> None:
+    """Index existing messages once, then keep the index in sync via triggers."""
+    already_indexed = _table_exists(db, "message_search")
+    trigger_count = db.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?)",
+        _MESSAGE_SEARCH_TRIGGER_NAMES,
+    ).fetchone()[0]
+    try:
+        db.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5(
+                content, username, reply_to_username,
+                content='messages', content_rowid='id', tokenize='trigram'
+            )
+        """)
+        _probe_message_search(db)
+    except sqlite3.OperationalError as exc:
+        if not _fts5_unavailable(exc):
+            raise
+        # A database may have been built on a host with FTS5. Leaving its
+        # triggers enabled would make otherwise ordinary message writes fail.
+        for trigger in _MESSAGE_SEARCH_TRIGGER_NAMES:
+            db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        logger.warning("SQLite has no FTS5 trigram index support; history search will scan within the chat")
+        return
+    delete = """
+        INSERT INTO message_search(message_search, rowid, content, username, reply_to_username)
+        VALUES ('delete', old.id, old.content, old.username, old.reply_to_username);
+    """
+    insert = """
+        INSERT INTO message_search(rowid, content, username, reply_to_username)
+        VALUES (new.id, new.content, new.username, new.reply_to_username);
+    """
+    for name, action, body in zip(
+        _MESSAGE_SEARCH_TRIGGER_NAMES,
+        ("INSERT", "DELETE", "UPDATE OF id, content, username, reply_to_username"),
+        (insert, delete, delete + insert),
+    ):
+        db.execute(f"CREATE TRIGGER IF NOT EXISTS {name} AFTER {action} ON messages BEGIN {body} END")
+    # Missing triggers mean the index may have missed writes in fallback mode.
+    if not already_indexed or trigger_count != len(_MESSAGE_SEARCH_TRIGGER_NAMES):
+        db.execute("INSERT INTO message_search(message_search) VALUES ('rebuild')")
+
+
+def _init_group_memory_tables(db: sqlite3.Connection) -> None:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS group_memory_progress (
+            chat_id INTEGER NOT NULL,
+            telegram_user_key TEXT NOT NULL,
+            last_message_id INTEGER NOT NULL,
+            PRIMARY KEY (chat_id, telegram_user_key)
+        )
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS group_memory_records (
+            id INTEGER PRIMARY KEY,
+            chat_id INTEGER NOT NULL,
+            telegram_user_key TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('fact', 'event')),
+            record_key TEXT NOT NULL,
+            text TEXT NOT NULL,
+            occurred_on TEXT NOT NULL,
+            source_message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            source_quote TEXT NOT NULL,
+            superseded_by_message_id INTEGER,
+            superseded_on TEXT,
+            UNIQUE (chat_id, telegram_user_key, kind, record_key, source_message_id)
+        )
+    """)
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_group_memory_lookup ON group_memory_records
+                  (chat_id, kind, telegram_user_key, record_key, superseded_by_message_id)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_group_memory_source ON group_memory_records (source_message_id)")
 
 
 def _backfill_reply_metadata_from_content(db: sqlite3.Connection) -> None:
@@ -654,11 +751,18 @@ def _init_user_memories_table(db: sqlite3.Connection) -> None:
             latest_display_name TEXT NOT NULL,
             memory_text TEXT NOT NULL DEFAULT '',
             last_refreshed_date TEXT,
+            refresh_cursor_timestamp TEXT,
+            refresh_cursor_id INTEGER,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
         '''
     )
+    columns = _get_table_columns(db, "user_memories")
+    if "refresh_cursor_timestamp" not in columns:
+        db.execute("ALTER TABLE user_memories ADD COLUMN refresh_cursor_timestamp TEXT")
+    if "refresh_cursor_id" not in columns:
+        db.execute("ALTER TABLE user_memories ADD COLUMN refresh_cursor_id INTEGER")
 
 
 def _init_user_memory_facts_table(db: sqlite3.Connection) -> None:
@@ -814,6 +918,7 @@ def init_db():
     # commits, it never closes, which on Windows keeps the file locked.
     with contextlib.closing(sqlite3.connect(db_file)) as db:
         _configure_sqlite_connection(db)
+        db.execute("BEGIN IMMEDIATE")
         _init_db_metadata_table(db)
         previous_schema_version = _get_db_schema_version(db)
         db.execute('''
@@ -854,13 +959,53 @@ def init_db():
         _init_global_memory_facts_table(db)
         _init_user_memory_candidates_table(db)
         _init_webadmin_login_tokens_table(db)
+        db.execute('''
+            CREATE TABLE IF NOT EXISTS llm_token_usage (
+                id INTEGER PRIMARY KEY,
+                recorded_at INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL CHECK (total_tokens > 0)
+            )
+        ''')
+        db.execute("CREATE INDEX IF NOT EXISTS idx_llm_token_usage_time ON llm_token_usage (recorded_at)")
+        _init_message_search(db)
         _backfill_reply_metadata_from_content(db)
+        _init_group_memory_tables(db)
         _set_db_schema_version(db, DB_SCHEMA_VERSION)
 
         db.commit()
         if previous_schema_version != DB_SCHEMA_VERSION:
             logger.info("Database schema version updated: %s -> %s", previous_schema_version, DB_SCHEMA_VERSION)
         logger.info("Database initialized: %s", db_file)
+
+
+async def add_llm_token_usage(total_tokens: int, *, recorded_at: int) -> None:
+    db_file = _db_file_path()
+    async with _connect(db_file) as db:
+        await db.execute(
+            "INSERT INTO llm_token_usage (recorded_at, total_tokens) VALUES (?, ?)",
+            (recorded_at, total_tokens),
+        )
+        await db.commit()
+
+
+async def get_llm_token_usage(*, as_of: Optional[int] = None) -> dict[str, int]:
+    """Return rolling totals plus all recorded usage, from one DB snapshot."""
+    now = int(time.time()) if as_of is None else as_of
+    aggregates = [
+        "COALESCE(SUM(CASE WHEN recorded_at >= ? THEN total_tokens ELSE 0 END), 0)"
+        for _ in LLM_TOKEN_WINDOWS
+    ]
+    aggregates.append("COALESCE(SUM(total_tokens), 0)")
+    params = [now - seconds for _, seconds in LLM_TOKEN_WINDOWS] + [now]
+    async with _connect(_db_file_path()) as db:
+        async with db.execute(
+            f"SELECT {', '.join(aggregates)} FROM llm_token_usage WHERE recorded_at <= ?",
+            params,
+        ) as cursor:
+            totals = await cursor.fetchone()
+    labels = [label for label, _ in LLM_TOKEN_WINDOWS] + ["all"]
+    return dict(zip(labels, totals, strict=True))
+
 
 async def add_message(
     chat_id: int,
@@ -977,13 +1122,16 @@ async def get_oldest_messages(chat_id: int, *, limit: int) -> list[MessageRow]:
         return [MessageRow(*row) for row in await cursor.fetchall()]
 
 
-def _cosine_top_k(query_vec: np.ndarray, matrix: np.ndarray, *, top_k: int) -> np.ndarray:
+def _cosine_scores(query_vec: np.ndarray, matrix: np.ndarray) -> np.ndarray:
     q = np.asarray(query_vec, dtype=np.float32)
     qn = np.linalg.norm(q) + 1e-8
 
     mn = np.linalg.norm(matrix, axis=1) + 1e-8
-    sims = (matrix @ q) / (mn * qn)
+    return (matrix @ q) / (mn * qn)
 
+
+def _cosine_top_k(query_vec: np.ndarray, matrix: np.ndarray, *, top_k: int) -> np.ndarray:
+    sims = _cosine_scores(query_vec, matrix)
     if top_k <= 0:
         top_k = 1
     top_k = min(top_k, sims.shape[0])
@@ -1009,67 +1157,47 @@ async def vector_search_messages(
     _ensure_db_parent_dir(db_file)
 
     candidate_limit = _rag_vector_candidate_limit()
-    sql = '''
-        SELECT m.id, m.chat_id, m.username, m.content, m.timestamp, m.reply_to_username, e.embedding, e.dim, e.signature
+    sql = f'''
+        SELECT m.id, e.embedding
         FROM message_embeddings e
-        JOIN messages m ON m.id = e.message_id
-        WHERE e.chat_id = ?
-          AND (
-            e.signature = ?
-            OR ((e.signature IS NULL OR e.signature = '') AND e.dim = ?)
-          )
+        JOIN messages m ON m.id = e.message_id AND m.chat_id = e.chat_id
+        WHERE e.chat_id = ? AND m.username != ?
+          AND (e.signature = ? OR e.signature IS NULL OR e.signature = '')
+          AND NOT {_INVALID_EMBEDDING_SHAPE_SQL}
     '''
-    params: list[Any] = [chat_id, query_metadata.signature, int(query_metadata.dim)]
+    query_dim = int(query_metadata.dim)
+    params: list[Any] = [chat_id, BOT_HISTORY_USERNAME, query_metadata.signature, query_dim, query_dim * _EMBEDDING_VALUE_BYTES]
     if candidate_limit > 0:
-        # Bound memory usage on very large chats: rank only the newest N
-        # *compatible* embedding rows. Filtering signature after LIMIT would
-        # let drifted rows crowd current vectors out of the window.
+        # Optional work cap for installations that explicitly set one.
         sql += " ORDER BY e.message_id DESC LIMIT ?"
         params.append(candidate_limit)
 
+    effective_top_k = max(1, _rag_top_k() if top_k is None else top_k)
+    best: list[tuple[float, int]] = []
     async with _connect(db_file) as db:
-        cursor = await db.execute(sql, tuple(params))
-        rows = await cursor.fetchall()
-
-    if not rows:
-        return []
-
-    query_dim = int(query_metadata.dim)
-
-    message_rows: list[MessageRow] = []
-    vectors: list[np.ndarray] = []
-    for row in rows:
-        msg = MessageRow(id=row[0], chat_id=row[1], username=row[2], content=row[3], timestamp=row[4], reply_to_username=row[5])
-        blob = row[6]
-        dim = int(row[7])
-        signature = row[8]
-        if signature:
-            if signature != query_metadata.signature:
-                continue
-        elif dim != query_dim:
-            continue
-        try:
-            vec = unpack_embedding(blob, dim)
-        except Exception:
-            logger.debug("Skipping undecodable embedding for message %s", row[0], exc_info=True)
-            continue
-        message_rows.append(msg)
-        vectors.append(vec)
-
-    if not vectors:
-        return []
-
-    try:
-        matrix = np.vstack(vectors).astype(np.float32, copy=False)
-    except Exception:
-        # Fallback if shapes inconsistent
-        return []
-
-    effective_top_k = _rag_top_k() if top_k is None else top_k
-    idx = _cosine_top_k(query_vec, matrix, top_k=effective_top_k)
-    selected = [message_rows[int(i)] for i in idx]
-    selected.sort(key=lambda r: r.id)
-    return selected
+        async with db.execute(sql, params) as cursor:
+            while batch := await cursor.fetchmany(1024):
+                ids, blobs = zip(*batch)
+                scores = _cosine_scores(query_vec, np.vstack([unpack_embedding(blob, query_dim) for blob in blobs]))
+                for score, message_id in zip(scores, ids):
+                    if not np.isfinite(score):
+                        continue
+                    candidate = (float(score), message_id)
+                    if len(best) < effective_top_k:
+                        heapq.heappush(best, candidate)
+                    else:
+                        heapq.heappushpop(best, candidate)
+        if not best:
+            return []
+        ranked_ids = [message_id for _, message_id in sorted(best, reverse=True)]
+        placeholders = ",".join("?" for _ in ranked_ids)
+        cursor = await db.execute(
+            f"""SELECT id, chat_id, username, content, timestamp, reply_to_username FROM messages
+                WHERE chat_id = ? AND id IN ({placeholders})""",
+            (chat_id, *ranked_ids),
+        )
+        by_id = {row[0]: MessageRow(*row) for row in await cursor.fetchall()}
+        return [by_id[message_id] for message_id in ranked_ids if message_id in by_id]
 
 
 RAG_TERM_STOPWORDS = {
@@ -1078,36 +1206,19 @@ RAG_TERM_STOPWORDS = {
 }
 
 
-def _query_terms(query: str, *, max_terms: int = 12) -> list[str]:
-    terms: list[str] = []
-    seen: set[str] = set()
-    for token in re.findall(r"[A-Za-z0-9_]{2,}|[\u4e00-\u9fff]{2,}", (query or "").lower()):
-        if token in RAG_TERM_STOPWORDS or token in seen:
+def history_search_terms(query: str, *, max_terms: int = 24) -> list[str]:
+    terms: dict[str, None] = {}
+    for token in re.findall(r"[a-z0-9_]{2,}|[\u3400-\u9fff]{2,}", (query or "")[:1200].lower()):
+        if token in RAG_TERM_STOPWORDS:
             continue
-        seen.add(token)
-        terms.append(token)
-        if len(terms) >= max_terms:
-            break
-    return terms
-
-
-def _keyword_score(row: MessageRow, terms: list[str], raw_query: str) -> int:
-    content = (row.content or "").lower()
-    username = (row.username or "").lower()
-    reply_to = (row.reply_to_username or "").lower()
-    haystack = f"{username} {reply_to} {content}"
-    score = 0
-    normalized_query = (raw_query or "").strip().lower()
-    if normalized_query and len(normalized_query) >= 4 and normalized_query in content:
-        score += 6
-    for term in terms:
-        if term in content:
-            score += 3
-        elif term in username or term in reply_to:
-            score += 1
-        elif term in haystack:
-            score += 1
-    return score
+        if token.isascii() or len(token) == 2:
+            terms[token] = None
+        else:
+            for offset in range(len(token) - 2):
+                terms[token[offset:offset + 3]] = None
+                terms[token[offset:offset + 2]] = None
+            terms[token[-2:]] = None
+    return list(terms)[:max_terms]
 
 
 async def keyword_search_messages(
@@ -1115,51 +1226,60 @@ async def keyword_search_messages(
     query: str,
     *,
     top_k: Optional[int] = None,
-    scan_limit: Optional[int] = None,
 ) -> list[MessageRow]:
-    terms = _query_terms(query)
-    if not terms and not (query or "").strip():
+    terms = history_search_terms(query)
+    if not terms:
         return []
 
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
-    effective_scan_limit = _rag_keyword_scan_back() if scan_limit is None else scan_limit
+    limit = max(1, _rag_top_k() if top_k is None else top_k)
+    fts_terms = [term for term in terms if len(term) >= 3]
+    columns = "m.id, m.chat_id, m.username, m.content, m.timestamp, m.reply_to_username"
 
     async with _connect(db_file) as db:
-        cursor = await db.execute(
-            '''
-            SELECT id, chat_id, username, content, timestamp, reply_to_username
-            FROM messages
-            WHERE chat_id = ?
-            ORDER BY id DESC
-            LIMIT ?
-            ''',
-            (chat_id, effective_scan_limit),
-        )
-        rows = [MessageRow(*row) for row in await cursor.fetchall()]
-
-    scored = [(_keyword_score(row, terms, query), row) for row in rows]
-    scored = [(score, row) for score, row in scored if score > 0]
-    scored.sort(key=lambda item: (-item[0], -item[1].id))
-
-    effective_top_k = _rag_top_k() if top_k is None else top_k
-    selected = [row for _, row in scored[:effective_top_k]]
-    selected.sort(key=lambda row: row.id)
-    return selected
+        rows = []
+        if fts_terms:
+            match = " OR ".join(f'"{term}"' for term in fts_terms)
+            try:
+                async with db.execute(
+                    f"""SELECT {columns} FROM message_search JOIN messages m ON m.id = message_search.rowid
+                        WHERE message_search MATCH ? AND m.chat_id = ? AND m.username != ?
+                          AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'message_search_insert')
+                        ORDER BY bm25(message_search, 1.0, 0.2, 0.2), m.id DESC LIMIT ?""",
+                    (match, chat_id, BOT_HISTORY_USERNAME, limit),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table: message_search" not in str(exc) and not _fts5_unavailable(exc):
+                    raise
+        if not rows or len(fts_terms) < len(terms):
+            # Trigram MATCH cannot find two-character terms.
+            score = " + ".join(
+                "(CASE WHEN instr(lower(m.content), ?) > 0 THEN ? "
+                "WHEN instr(lower(m.username || ' ' || coalesce(m.reply_to_username, '')), ?) > 0 THEN 1 ELSE 0 END)"
+                for _ in terms
+            )
+            params = [value for term in terms for value in (term, len(term), term)]
+            async with db.execute(
+                f"""SELECT {columns} FROM messages m
+                    WHERE m.chat_id = ? AND m.username != ? AND ({score}) > 0
+                    ORDER BY ({score}) DESC, m.id DESC LIMIT ?""",
+                (chat_id, BOT_HISTORY_USERNAME, *params, *params, limit),
+            ) as cursor:
+                supplemental = [MessageRow(*row) for row in await cursor.fetchall()]
+                return _merge_retrieved_messages([MessageRow(*row) for row in rows], supplemental, top_k=limit)
+    return [MessageRow(*row) for row in rows[:limit]]
 
 
 def _merge_retrieved_messages(*groups: list[MessageRow], top_k: int) -> list[MessageRow]:
-    seen: set[int] = set()
-    merged: list[MessageRow] = []
+    rows: dict[int, MessageRow] = {}
+    scores: dict[int, float] = {}
     for group in groups:
-        for row in group:
-            if row.id in seen:
-                continue
-            seen.add(row.id)
-            merged.append(row)
-            if len(merged) >= top_k:
-                return merged
-    return merged
+        for rank, row in enumerate(group, start=1):
+            rows[row.id] = row
+            scores[row.id] = scores.get(row.id, 0.0) + 1.0 / (10 + rank)
+    return [rows[key] for key in sorted(scores, key=lambda key: (-scores[key], -key))[:top_k]]
 
 
 async def get_rag_context(
@@ -1215,23 +1335,40 @@ async def get_prompt_context_parts(
 
     retrieved: list[MessageRow] = []
     if _rag_enabled() and effective_retrieved_k > 0 and (query or "").strip():
+        search_k = effective_retrieved_k * 2
+        vector_retrieved: list[MessageRow] = []
+        keyword_retrieved: list[MessageRow] = []
         try:
-            search_k = max(effective_retrieved_k * 2, effective_retrieved_k)
             vector_retrieved = await vector_search_messages(chat_id, query, top_k=search_k)
+        except Exception:
+            logger.exception("Vector search failed")
+        try:
             keyword_retrieved = await keyword_search_messages(chat_id, query, top_k=search_k)
-            retrieved = _merge_retrieved_messages(vector_retrieved, keyword_retrieved, top_k=search_k)
-        except Exception as e:
-            logger.exception("Vector search failed: %s", e)
-            retrieved = []
+        except Exception:
+            logger.exception("Keyword search failed")
+        retrieved = _merge_retrieved_messages(vector_retrieved, keyword_retrieved, top_k=search_k)
 
     prompt_ids = anchor_ids | {m.id for m in recent}
     retrieved = [m for m in retrieved if m.id not in prompt_ids and m.username != BOT_HISTORY_USERNAME]
-    retrieved = retrieved[:effective_retrieved_k]
-    retrieved.sort(key=lambda m: m.id)
+    # Apply the budget in rank order; chronological presentation must not
+    # remove a strong match simply because its message is more recent.
+    retrieved_by_id: dict[int, str] = {}
+    remaining = _rag_context_max_chars()
+    for match in retrieved[:effective_retrieved_k]:
+        line = _format_message(match)
+        if remaining > 0 and len(line) > remaining:
+            if not retrieved_by_id:
+                retrieved_by_id[match.id] = line[: max(0, remaining - 1)].rstrip() + "…"
+            break
+        retrieved_by_id[match.id] = line
+        if remaining > 0:
+            remaining = max(0, remaining - len(line) - 1)
+            if remaining == 0:
+                break
 
     anchor_lines = [_format_message(m) for m in anchor]
     recent_lines = [_format_message(m) for m in recent]
-    retrieved_lines = [_format_message(m) for m in retrieved]
+    retrieved_lines = [retrieved_by_id[key] for key in sorted(retrieved_by_id)]
     recent_budget = _recent_context_max_chars()
     if anchor_lines:
         anchor_lines = _trim_context_lines(anchor_lines, max_chars=max(1, recent_budget // 3), keep="first")
@@ -1240,7 +1377,6 @@ async def get_prompt_context_parts(
         recent_lines = anchor_lines + recent_lines
     else:
         recent_lines = _trim_context_lines(recent_lines, max_chars=recent_budget, keep="last")
-    retrieved_lines = _trim_context_lines(retrieved_lines, max_chars=_rag_context_max_chars(), keep="first")
     return recent_lines, retrieved_lines
 
 async def get_messages(chat_id: int) -> list[str]:
@@ -1261,7 +1397,8 @@ async def get_user_memory(telegram_user_key: str) -> Optional[UserMemoryRow]:
     async with _connect(db_file) as db:
         cursor = await db.execute(
             '''
-            SELECT telegram_user_key, latest_display_name, memory_text, last_refreshed_date
+            SELECT telegram_user_key, latest_display_name, memory_text, last_refreshed_date,
+                   refresh_cursor_timestamp, refresh_cursor_id
             FROM user_memories
             WHERE telegram_user_key = ?
             ''',
@@ -1271,7 +1408,9 @@ async def get_user_memory(telegram_user_key: str) -> Optional[UserMemoryRow]:
 
     if not row:
         return None
-    return UserMemoryRow(*row)
+    cursor_timestamp, cursor_id = row[4:6]
+    message_cursor = (cursor_timestamp, cursor_id) if cursor_timestamp is not None and cursor_id is not None else None
+    return UserMemoryRow(*row[:4], message_cursor=message_cursor)
 
 
 async def upsert_user_memory(
@@ -1280,6 +1419,7 @@ async def upsert_user_memory(
     latest_display_name: str,
     memory_text: str,
     last_refreshed_date: Optional[str],
+    message_cursor: Optional[tuple[str, int]] = None,
 ) -> None:
     if not telegram_user_key:
         return
@@ -1295,15 +1435,19 @@ async def upsert_user_memory(
                 latest_display_name,
                 memory_text,
                 last_refreshed_date,
+                refresh_cursor_timestamp,
+                refresh_cursor_id,
                 updated_at
-            ) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(telegram_user_key) DO UPDATE SET
                 latest_display_name = excluded.latest_display_name,
                 memory_text = excluded.memory_text,
                 last_refreshed_date = excluded.last_refreshed_date,
+                refresh_cursor_timestamp = excluded.refresh_cursor_timestamp,
+                refresh_cursor_id = excluded.refresh_cursor_id,
                 updated_at = CURRENT_TIMESTAMP
             ''',
-            (telegram_user_key, latest_display_name, memory_text, last_refreshed_date),
+            (telegram_user_key, latest_display_name, memory_text, last_refreshed_date, *(message_cursor or (None, None))),
         )
         await db.commit()
 
@@ -1960,9 +2104,9 @@ async def archive_user_memory_fact(fact_id: int) -> bool:
     )
 
 
-async def archive_user_memory_facts(fact_ids: list[int]) -> int:
+async def archive_user_memory_facts(telegram_user_key: str, fact_ids: list[int]) -> int:
     valid_ids = [int(fact_id) for fact_id in fact_ids if int(fact_id) > 0]
-    if not valid_ids:
+    if not telegram_user_key or not valid_ids:
         return 0
 
     db_file = _db_file_path()
@@ -1973,9 +2117,9 @@ async def archive_user_memory_facts(fact_ids: list[int]) -> int:
             f'''
             UPDATE user_memory_facts
             SET is_active = 0, updated_at = CURRENT_TIMESTAMP
-            WHERE id IN ({placeholders}) AND is_active = 1
+            WHERE telegram_user_key = ? AND id IN ({placeholders}) AND is_active = 1
             ''',
-            tuple(valid_ids),
+            (telegram_user_key, *valid_ids),
         )
         await db.commit()
         return cursor.rowcount
@@ -2408,6 +2552,7 @@ async def get_user_messages_for_memory(
     *,
     start_date_exclusive: Optional[str],
     end_date_inclusive: str,
+    after_message: Optional[tuple[str, int]] = None,
     limit: Optional[int] = 200,
 ) -> list[MessageRow]:
     if not telegram_user_key:
@@ -2430,7 +2575,10 @@ async def get_user_messages_for_memory(
     if start_date_exclusive:
         query += " AND timestamp >= date(?, '+1 day')"
         params.append(start_date_exclusive)
-    query += " AND timestamp < date(?, '+1 day') ORDER BY id ASC"
+    if after_message is not None:
+        query += " AND (timestamp, id) > (?, ?)"
+        params.extend(after_message)
+    query += " AND timestamp < date(?, '+1 day') ORDER BY timestamp ASC, id ASC"
     params.append(end_date_inclusive)
     if limit and limit > 0:
         query += " LIMIT ?"
@@ -2623,6 +2771,7 @@ async def get_embedding_health_report() -> dict[str, Any]:
         "messages": 0,
         "embeddings": 0,
         "messages_without_embedding": 0,
+        "invalid_embeddings": 0,
         "stored_profiles": [],
         "needs_reindex": False,
         "reasons": [],
@@ -2642,6 +2791,12 @@ async def get_embedding_health_report() -> dict[str, Any]:
         report["messages_without_embedding"] = int((await cursor.fetchone() or [0])[0])
 
         cursor = await db.execute(
+            f"SELECT COUNT(*) FROM message_embeddings e WHERE e.signature = ? AND {_INVALID_EMBEDDING_SHAPE_SQL}",
+            (runtime.signature, runtime.dim, runtime.dim * _EMBEDDING_VALUE_BYTES),
+        )
+        report["invalid_embeddings"] = int((await cursor.fetchone() or [0])[0])
+
+        cursor = await db.execute(
             '''
             SELECT COALESCE(signature, ''), COALESCE(backend, ''), COALESCE(model, ''), dim, COUNT(*)
             FROM message_embeddings
@@ -2656,7 +2811,7 @@ async def get_embedding_health_report() -> dict[str, Any]:
             "signature": row[0],
             "backend": row[1],
             "model": row[2],
-            "dim": int(row[3]),
+            "dim": row[3],
             "count": int(row[4]),
         }
         for row in rows
@@ -2666,6 +2821,8 @@ async def get_embedding_health_report() -> dict[str, Any]:
     reasons: list[str] = []
     if report["messages_without_embedding"]:
         reasons.append(f"{report['messages_without_embedding']} messages do not have embeddings")
+    if report["invalid_embeddings"]:
+        reasons.append(f"{report['invalid_embeddings']} embeddings with the runtime signature have invalid dimensions or data")
 
     if stored_profiles:
         stored_signatures = {profile["signature"] for profile in stored_profiles if profile["signature"]}
@@ -2705,10 +2862,9 @@ async def reindex_message_embeddings(*, chat_id: Optional[int] = None) -> dict[s
     db_file = _db_file_path()
     _ensure_db_parent_dir(db_file)
 
-    # Only rows that are missing an embedding or carry a drifted signature
-    # need re-embedding; the end state is identical to a full rebuild.
-    where_clause = "LEFT JOIN message_embeddings e ON e.message_id = m.id WHERE (e.message_id IS NULL OR e.signature IS NULL OR e.signature != ?)"
-    params: list[Any] = [runtime.signature]
+    where_clause = f"""LEFT JOIN message_embeddings e ON e.message_id = m.id
+        WHERE (e.signature IS NOT ? OR {_INVALID_EMBEDDING_SHAPE_SQL})"""
+    params: list[Any] = [runtime.signature, runtime.dim, runtime.dim * _EMBEDDING_VALUE_BYTES]
     if chat_id is not None:
         where_clause += " AND m.chat_id = ?"
         params.append(chat_id)

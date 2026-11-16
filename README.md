@@ -51,7 +51,7 @@ Group text, photo, and sticker messages converge into the same reply pipeline in
 
 1. Store the message and reply-chain metadata in SQLite.
 2. Build memory subjects for the sender and, when relevant, the replied-to author.
-3. Read cached personal and group-scoped global memory; schedule background personal memory maintenance.
+3. Schedule group-specific extraction after storing the message; read current facts and relevant events without waiting for extraction.
 4. Detect direct triggers: replying to the bot, mentioning `@BotUsername`, `mioo`, or `小小宫`.
 5. Skip ambient replies during per-chat cooldown, when another bot is addressed, or when the user asks the bot to stop.
 6. For ambient messages, run a structured activation probe that returns a generation plan (`memory_focus`, `needs_rag`, `rag_query_hint`, and related fields).
@@ -70,15 +70,7 @@ Group text, photo, and sticker messages converge into the same reply pipeline in
 
 ### Personal Memory
 
-MioBot keeps memory in layers:
-
-- `user_memories`: compact summary text for prompt injection.
-- `user_memory_facts`: structured long-term facts with type, confidence, evidence message IDs, and active/archive state.
-- `user_memory_candidates`: pending fast/slow candidates extracted from high-signal user messages.
-
-High-signal messages create pending candidates in the background. Fast candidates or enough accumulated slow candidates trigger consolidation into structured facts. Memory refreshes can also archive stale or contradictory fact IDs returned by the model.
-
-Personal memory injected into group replies is intent-aware: the activation probe's `conversation_intent` and the current query text influence which structured facts are selected for the prompt.
+Group replies use facts scoped to the current Telegram chat and user, plus relevant events from the same chat. Each fact version and event has a source message ID and quote. Corrections leave the old version available to historical queries. Legacy summaries and candidates remain accessible to admins and are never injected into group replies.
 
 ### Group-Scoped Global Memory
 
@@ -197,9 +189,9 @@ The pipeline does the following:
 
 1. Builds stable sender identity using the Telegram numeric user ID when available, plus optional `replied_to_author` memory subject metadata.
 2. Extracts reply-chain metadata, including the parent Telegram message ID and parent display name.
-3. Reads cached personal and group-scoped global memory via `_load_group_reply_memory_context()` without waiting for a refresh.
-4. Schedules background personal memory refresh and candidate extraction.
-5. Stores the user message in SQLite and returns the database message ID for evidence tracking.
+3. Stores the user message in SQLite and returns its DB ID.
+4. Schedules background extraction scoped to the chat and author.
+5. Reads scoped facts and events for replies without waiting for extraction.
 6. Skips replies when another bot is addressed, when the user asks the bot to stop (with a short acknowledgement on direct triggers), or during ambient reply cooldown.
 7. Detects direct triggers: reply-to-bot, `@BotUsername`, `mioo`, or `小小宫`.
 8. For ambient messages, asks [app/reply2message.py](app/reply2message.py) for a structured `ReplyActivationDecision` (including `memory_focus`, `needs_rag`, and `rag_query_hint`).
@@ -208,7 +200,7 @@ The pipeline does the following:
 11. Calls `generate_group_reply()` to produce structured JSON (`reply_content`, `support_level`), applies output guards for forbidden escalation or false-action claims, and stores the bot reply back into `messages`.
 12. Optionally selects and sends a cached sticker, respecting support level, cooldown, and per-chat sticker ratio limits.
 
-This design keeps reply latency low: expensive memory refreshes, candidate extraction, and sync media extraction are moved out of the main async path where possible.
+Memory extraction runs in the background so replies can use the last completed batch.
 
 The prompt layout is shaped for provider-side KV or prompt-cache reuse. A shared context-protocol system message and earlier history are emitted as append-only messages. On the next turn, the previous latest message is appended to that history rather than rewriting one monolithic prompt. Durable memory, RAG results, message-specific context, direct-address flags, and runtime state follow the history; the newest message remains the final message. Ambient reply probes use a shorter history (`PROBE_MESSAGE_REVIEW_BACK`) and no RAG unless the probe requests it; when a busy chat's recent-history window rolls, `PROMPT_CACHE_ANCHOR_MESSAGES` oldest messages preserve a stable prefix.
 
@@ -227,11 +219,13 @@ Support levels drive downstream behavior:
 | `messages` | Chat messages, Telegram message IDs, reply-chain metadata, stable user keys |
 | `message_embeddings` | One embedding row per message, including model/backend/signature metadata |
 | `sticker_descriptions` | Cached natural-language sticker descriptions and outbound reply metadata |
-| `user_memories` | Per-user compact memory summary |
+| `group_memory_records` / `group_memory_progress` | Scoped events, fact versions, evidence, and checkpoints |
+| `user_memories` | Legacy summary for admin inspection |
 | `user_memory_facts` | Active/archived structured long-term facts with confidence and evidence IDs |
 | `user_memory_candidates` | Pending/accepted/rejected memory candidates extracted from messages |
 | `global_memory_facts` | Active/archived chat-scoped facts with confidence and evidence IDs |
 | `webadmin_login_tokens` | One-time web admin login tokens |
+| `llm_token_usage` | Timestamp and total tokens reported per model request |
 
 `add_message()` commits the message row before running embedding generation. That keeps slow embedding work from holding a SQLite write lock. Embedding insertion is best-effort: if embedding fails, the message still remains available for recent context and future memory refreshes.
 
@@ -240,42 +234,21 @@ Support levels drive downstream behavior:
 RAG uses a hybrid retrieval strategy:
 
 - recent context comes from chronological `messages` rows in the same chat;
-- vector search uses FastEmbed vectors stored in `message_embeddings`;
-- keyword search scans recent historical messages for lexical overlap;
-- vector and keyword results are merged, deduplicated, and trimmed by context budgets.
+- vector search ranks FastEmbed vectors across the chat in bounded batches;
+- keyword search uses SQLite FTS5 across all history in the chat, with a within-chat fallback for short terms or builds without FTS5;
+- vector and keyword ranks are combined and deduplicated before applying the context budget.
 
 The RAG query is not just the raw user message. [app/main_helpers.py](app/main_helpers.py) extracts keywords and augments the query with relevant message-specific context, including reply targets, image text, sticker descriptions, and sender display. This makes retrieval more likely to find the conversation thread the user is actually referring to.
 
-The `miobot-rag` CLI exposes health and reindex commands. Health checks compare stored embedding signatures against the current runtime embedding signature; reindex rebuilds embeddings globally or for one chat.
+The `miobot-rag` CLI exposes health and reindex commands. Health checks detect missing embeddings, signature drift, and invalid vector dimensions or data. Reindex repairs affected embeddings globally or for one chat. Keyword retrieval remains available when vector retrieval fails.
 
-### Personal Memory System
+### Group Long-Term Memory
 
-[app/user_memory.py](app/user_memory.py) manages long-term user memory. It intentionally separates memory into three layers:
+[app/long_memory.py](app/long_memory.py) processes up to 40 messages per page in the background, scoped to the chat and author. An explicit correction or request to remember can trigger same-day extraction. The daily model-call limit still applies. Records and their checkpoint commit together.
 
-1. `user_memory_candidates`: lightweight pending facts extracted from high-signal user messages.
-2. `user_memory_facts`: durable structured facts used as the primary source of truth.
-3. `user_memories.memory_text`: a compact summary used directly in prompts.
+Facts use a stable subject/property key; a changed value supersedes the previous version on the effective day supported by the source quote. A late report can fill in a historical version without replacing a newer one. Events also need a verifiable quote. Ask the bot about a current fact, or include a date such as `mioo 2026年4月北辰用哪个仓库？` to look up a past version.
 
-Candidate extraction is rule-based and runs in the background after a message is stored. Messages containing signals like `remember`, `from now on`, `我喜欢`, `以后`, `项目`, or `目标` can produce candidates. Explicit future preference language creates `fast` candidates; weaker durable signals create `slow` candidates.
-
-Memory refresh consolidates pending candidates, existing facts, and historical messages through the configured LLM. The expected JSON output contains:
-
-```json
-{
-  "memory_text": "short durable summary lines",
-  "facts": [
-    {
-      "type": "preference",
-      "text": "Prefers concise implementation plans",
-      "confidence": 0.84,
-      "evidence_message_ids": [123]
-    }
-  ],
-  "archive_fact_ids": [12]
-}
-```
-
-`archive_fact_ids` lets the model deactivate stale or contradictory facts instead of keeping conflicting memories active. Empty memories bootstrap from all previous messages for that user. Manual `/memory_refresh` forces regeneration from history.
+Startup creates a full-text index for existing messages. Without FTS5 trigram support, the bot searches the group's stored messages directly and rebuilds the index when support returns. Events and fact versions are built gradually from source messages when the group is active. Admins can process the next page with `/memory_refresh <user> <chat_id>`. In a private chat, `/memory_forget <chat_id> <telegram_message_id>` deletes the source and its derived group memory; an older fact is not promoted back to current.
 
 ### Memory Admin Tools
 
@@ -370,7 +343,7 @@ DB_FILE=data/message_history.db
 MESSAGE_REVIEW_BACK=80
 RAG_TOP_K=12
 # Upper bound on embedding rows ranked per vector search (0 = unlimited).
-RAG_VECTOR_CANDIDATE_LIMIT=50000
+RAG_VECTOR_CANDIDATE_LIMIT=0
 PROBE_MESSAGE_REVIEW_BACK=12
 PROMPT_CACHE_ANCHOR_MESSAGES=12
 EMBED_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
@@ -455,7 +428,7 @@ Typical private-chat flow:
 /memory_refresh tg_user:123456789
 ```
 
-The summary in `user_memories` is what gets injected into normal group-reply prompts. Structured facts in `user_memory_facts` are also shown in that personal memory context. Candidate commands only affect pending candidates; they do not edit the compact summary unless you accept candidates and then refresh or set the summary manually.
+Commands that edit summaries, facts, or candidates manage legacy records. Group replies use the separate records described above.
 
 | Command | Purpose |
 | --- | --- |
@@ -464,7 +437,8 @@ The summary in `user_memories` is what gets injected into normal group-reply pro
 | `/memory_audit [limit]` | Scan for malformed summary memory (`0` = full scan) |
 | `/memory <user>` | View one user's summary and structured facts |
 | `/memory_search <keyword>` | Search memory summaries and facts |
-| `/memory_refresh <user>` | Regenerate one user's memory from history |
+| `/memory_refresh <user> [chat_id]` | Process the next page in that group, or omit chat ID to update the legacy summary |
+| `/memory_forget <chat_id> <telegram_message_id>` | Forget a stored message and its derived group memory |
 | `/memory_set <user> <text>` | Replace one user's summary memory |
 | `/memory_candidates [user]` | List pending memory candidates |
 | `/memory_accept <candidate_id>` | Accept a candidate into structured facts |
@@ -475,6 +449,9 @@ The summary in `user_memories` is what gets injected into normal group-reply pro
 | `/global_memory_set <chat_id> <fact_type> <text>` | Add or update a group-scoped global memory fact |
 | `/global_memory_delete <chat_id> <fact_id>` | Archive a group-scoped global memory fact |
 | `/webadmin_token [duration]` | Create a one-time web admin login URL |
+| `/tokens` | Show total model token usage in millions for 5m, 1h, 7d, 30d, and all time |
+
+Send `/tokens` to the bot in a private chat as a configured admin. The totals combine text and vision requests, including background calls, across all chats using this database. The time windows roll back from the moment you query. `all` covers recorded usage since tracking started. Requests with no provider-reported usage and calls made before tracking started are excluded.
 
 `<user>` accepts either a numeric Telegram user ID or `tg_user:<id>`.
 
@@ -689,15 +666,7 @@ Web Admin 支持中英文切换、浏览聊天记录、编辑个人记忆摘要�
 
 ### 个人记忆
 
-个人记忆分为三层：
-
-- `user_memories`：用于 prompt 注入的压缩摘要。
-- `user_memory_facts`：结构化长期 facts，带类型、置信度、证据消息和 active/archive 状态。
-- `user_memory_candidates`：从高信号消息里后台抽取的 pending 候选。
-
-明确“记住/以后/remember/from now on”的内容会进入 fast candidate；普通偏好、身份、项目、目标等会进入 slow candidate。fast candidate 或累计足够多的 slow candidate 会触发合并进 facts。模型也可以返回 `archive_fact_ids` 来归档冲突或过期事实。
-
-注入群聊 prompt 的个人记忆是 intent-aware 的：activation probe 的 `conversation_intent` 与当前 query 会影响哪些结构化 facts 被选中。
+群聊回复只读取当前群、当前用户的事实和本群的相关事件。事件和事实版本都带原消息 ID 和引文。纠正后的旧版本仍可用于回答当时的问题。旧跨群摘要和候选可由管理员查看，不再进入群聊回复。
 
 ### 群级全局记忆
 
@@ -766,9 +735,9 @@ Twitter/X 走 [app/twitter_downloader.py](app/twitter_downloader.py)，支持图
 
 1. 根据 Telegram numeric user ID 构造稳定用户 key，并在需要时附加 `replied_to_author` 记忆主体。
 2. 提取回复链元数据，包括父消息 Telegram ID 和父消息发送者。
-3. 通过 `_load_group_reply_memory_context()` 读取缓存的个人记忆与群级全局记忆，不在主回复路径里等待刷新。
-4. 后台调度个人记忆刷新和候选记忆抽取。
-5. 把用户消息写入 SQLite，并拿到 DB message ID 作为 evidence。
+3. 把用户消息写入 SQLite，并保留数据库消息 ID 作为证据。
+4. 按群和发言人调度后台记忆提取。
+5. 回复时读取本群事实和事件，不等待这次提取完成。
 6. 跳过仅@其他 bot、用户要求闭嘴（直接触发时简短回应）或环境回复冷却期内的消息。
 7. 判断 direct trigger：回复 bot、提到 `@BotUsername`、`mioo`、`小小宫`。
 8. 普通环境消息先调用 [app/reply2message.py](app/reply2message.py) 获取结构化 `ReplyActivationDecision`（含 `memory_focus`、`needs_rag`、`rag_query_hint`）。
@@ -777,7 +746,7 @@ Twitter/X 走 [app/twitter_downloader.py](app/twitter_downloader.py)，支持图
 11. 调用 `generate_group_reply()` 生成结构化 JSON（`reply_content`、`support_level`），应用输出守卫，并把 bot 回复写回 `messages`。
 12. 可选选择并发送缓存贴纸，遵守 support level、冷却与每群贴纸比例限制。
 
-这条设计的重点是保持回复低延迟：记忆刷新、候选抽取、同步媒体解析都尽量放到主回复路径之外。
+记忆提取在后台执行，回复可使用最近一次已经保存的结果。
 
 Prompt 结构专门照顾 provider 侧 KV cache / prompt cache。共享的上下文协议与稳定规则放在 system prompt，早期聊天历史以可追加的独立 message 发送；下一轮会把上一条最新消息追加到历史末尾，而不会从头重写一个大 prompt。长期个人/全局记忆、RAG 结果、当前消息专属上下文、direct-address flags 与 runtime state 均位于历史之后，最新消息始终最后发送。环境消息的 probe 使用更短历史（`PROBE_MESSAGE_REVIEW_BACK`）且默认不触发 RAG，除非 probe 明确要求；高频群聊的历史窗口滚动时，`PROMPT_CACHE_ANCHOR_MESSAGES` 会保留最早消息作为稳定锚点。
 
@@ -796,11 +765,13 @@ Prompt 结构专门照顾 provider 侧 KV cache / prompt cache。共享的上下
 | `messages` | 群聊消息、Telegram message ID、回复链元数据、稳定用户 key |
 | `message_embeddings` | 每条消息的 embedding，以及模型、backend、signature |
 | `sticker_descriptions` | 贴纸自然语言描述缓存与出站回复元数据 |
-| `user_memories` | 用户压缩记忆摘要 |
+| `group_memory_records` / `group_memory_progress` | 本群事件、事实版本、来源和处理进度 |
+| `user_memories` | 供管理员查看的旧跨群摘要 |
 | `user_memory_facts` | 结构化长期 facts，带置信度、证据和 active/archive 状态 |
 | `user_memory_candidates` | 从消息中抽取的 pending/accepted/rejected 记忆候选 |
 | `global_memory_facts` | 群级结构化 facts，带置信度、证据和 active/archive 状态 |
 | `webadmin_login_tokens` | Web Admin 一次性登录 token |
+| `llm_token_usage` | 每次模型请求的时间和模型返回的 token 总数 |
 
 `add_message()` 会先提交消息行，再生成 embedding。这样慢 embedding 不会持有 SQLite 写锁。embedding 写入是 best-effort；即使失败，消息仍然能用于最近上下文和未来记忆刷新。
 
@@ -809,42 +780,21 @@ Prompt 结构专门照顾 provider 侧 KV cache / prompt cache。共享的上下
 RAG 是 hybrid retrieval：
 
 - 最近上下文从同一 chat 的 `messages` 按时间读取。
-- 向量检索使用 FastEmbed 和 `message_embeddings`。
-- keyword 检索扫描历史消息做词面重合。
-- 两路结果合并、去重，再按上下文预算裁剪。
+- 向量检索分块排序本群的 FastEmbed 向量。
+- 关键词通过 SQLite FTS5 检索本群完整历史；短词或没有 FTS5 时在本群内回退匹配。
+- 两路按名次融合、去重，再按上下文预算裁剪。
 
 RAG query 不只是当前文本。[app/main_helpers.py](app/main_helpers.py) 会加入回复目标、图片文字、贴纸描述、发送者显示名等上下文，让检索更容易命中当前对话真正指向的历史内容。
 
-`miobot-rag` CLI 提供 `health` 和 `reindex`。`health` 用于检查 embedding 签名，`reindex` 用于全库或单 chat 重建 embedding。
+`miobot-rag` CLI 提供 `health` 和 `reindex`。`health` 检查缺失的向量、签名漂移、维度或数据损坏；`reindex` 可在全库或单个聊天中修复受影响的向量。向量检索失败时仍会尝试关键词检索。
 
-### 个人记忆系统
+### 群聊长记忆
 
-[app/user_memory.py](app/user_memory.py) 维护长期用户记忆，分三层：
+[app/long_memory.py](app/long_memory.py) 按群和发言人后台整理消息，每批最多 40 条。明确的纠正或「记住」可以触发当天整理。记录与处理进度一起提交，模型调用仍受每日额度限制。
 
-1. `user_memory_candidates`：从高信号消息中后台抽取的候选事实。
-2. `user_memory_facts`：结构化、可归档的长期事实，是主要真实来源。
-3. `user_memories.memory_text`：注入 prompt 的压缩摘要。
+事实使用稳定的「主体.属性」键。原消息引文明确支持生效日期时，新值按该日期替代旧值；晚到的补记可以补全历史版本，不会覆盖已知的较新版本。事件也需提供可核验的引文。可以在群里问现状，也可以带日期追问当时的版本，例如 `mioo 2026年4月北辰用哪个仓库？`。
 
-候选抽取是轻量规则式的。包含 `remember`、`from now on`、`我喜欢`、`以后`、`项目`、`目标` 等信号的消息可能生成 candidate。明确未来偏好会进入 `fast`，较弱但可能长期有用的信息进入 `slow`。
-
-记忆刷新会把 pending candidates、已有 facts 和历史消息交给 LLM 合并。期望 JSON 结构是：
-
-```json
-{
-  "memory_text": "short durable summary lines",
-  "facts": [
-    {
-      "type": "preference",
-      "text": "Prefers concise implementation plans",
-      "confidence": 0.84,
-      "evidence_message_ids": [123]
-    }
-  ],
-  "archive_fact_ids": [12]
-}
-```
-
-`archive_fact_ids` 用于停用冲突或过期 facts。空记忆会从该用户全部历史消息 bootstrap；管理员 `/memory_refresh` 会强制从历史重新生成。
+启动时会为旧消息建立全文索引。不支持 FTS5 trigram 时直接检索本群的原消息，恢复支持后会重建索引。事件与事实版本在群里有活动时从原消息分批整理。管理员可在私聊用 `/memory_refresh <user> <chat_id>` 处理下一批；`/memory_forget <chat_id> <telegram_message_id>` 移除该来源及其派生记忆。删除纠正来源不会把旧版本恢复为当前事实。
 
 ### 记忆管理员工具
 
@@ -939,7 +889,7 @@ DB_FILE=data/message_history.db
 MESSAGE_REVIEW_BACK=80
 RAG_TOP_K=12
 # 向量检索每次排序的 embedding 行上限（0 = 不限制）
-RAG_VECTOR_CANDIDATE_LIMIT=50000
+RAG_VECTOR_CANDIDATE_LIMIT=0
 PROBE_MESSAGE_REVIEW_BACK=12
 PROMPT_CACHE_ANCHOR_MESSAGES=12
 EMBED_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
@@ -1010,7 +960,7 @@ Ark endpoint 已统一：只配置 `ARK_API_ENDPOINT`。文本模型使用自动
 /memory_refresh tg_user:123456789
 ```
 
-`user_memories` 里的 summary 会进入普通群聊回复的 personal memory prompt；`user_memory_facts` 里的结构化 facts 也会展示在 personal memory context 里。candidate 命令只处理 pending 候选；接受 candidate 会写入 facts，但如果想马上改 summary，可以再执行 `/memory_refresh` 或直接 `/memory_set`。
+摘要、事实和候选管理命令处理旧记录，供管理员使用。群聊回复使用新版群内记录。
 
 | 命令 | 作用 |
 | --- | --- |
@@ -1019,7 +969,8 @@ Ark endpoint 已统一：只配置 `ARK_API_ENDPOINT`。文本模型使用自动
 | `/memory_audit [limit]` | 扫描格式异常的 summary（`0` = 全量扫描） |
 | `/memory <user>` | 查看某个用户的 summary 和 facts |
 | `/memory_search <keyword>` | 搜索 summary 和 facts |
-| `/memory_refresh <user>` | 从历史消息重新生成某个用户的记忆 |
+| `/memory_refresh <user> [chat_id]` | 处理指定群的下一批消息；省略群 ID 时更新旧摘要 |
+| `/memory_forget <chat_id> <telegram_message_id>` | 从 Bot 历史及群记忆中移除指定来源 |
 | `/memory_set <user> <text>` | 替换某个用户的 summary 记忆 |
 | `/memory_candidates [user]` | 查看 pending 记忆候选 |
 | `/memory_accept <candidate_id>` | 接受候选并写入 facts |
@@ -1030,6 +981,9 @@ Ark endpoint 已统一：只配置 `ARK_API_ENDPOINT`。文本模型使用自动
 | `/global_memory_set <chat_id> <fact_type> <text>` | 新增或更新群级全局记忆 fact |
 | `/global_memory_delete <chat_id> <fact_id>` | 归档群级全局记忆 fact |
 | `/webadmin_token [duration]` | 创建 Web Admin 一次性登录链接 |
+| `/tokens` | 以百万 token 为单位，查看 5m、1h、7d、30d 和 all 总用量 |
+
+已配置的管理员可以在 Bot 私聊中发送 `/tokens`。统计合计所有聊天的文本、视觉及后台模型调用，时间窗口从查询时刻往回滚动。`all` 是启用统计后的累计值；启用之前的调用和未返回用量的请求不会计入。
 
 `<user>` 可以是 Telegram 数字用户 ID，也可以是 `tg_user:<id>`。
 

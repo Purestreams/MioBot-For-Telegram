@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import datetime as dt
 import json
 import logging
@@ -10,7 +11,9 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Optional
+from weakref import WeakValueDictionary
 
+from app import long_memory
 from app.ai_model import chat_completion_text
 from app.database import (
     GlobalMemoryFactRow,
@@ -60,14 +63,9 @@ class _DailyMemoryRefreshQuota:
         self._counts[telegram_user_key] += 1
         return True
 
-    def release(self, telegram_user_key: str, *, today: dt.date) -> None:
-        """Give back a slot when the LLM call did not complete a refresh."""
-        if self._dates.get(telegram_user_key) != today:
-            return
-        self._counts[telegram_user_key] = max(0, self._counts.get(telegram_user_key, 0) - 1)
-
 
 _MEMORY_REFRESH_QUOTA = _DailyMemoryRefreshQuota()
+_MEMORY_REFRESH_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def _memory_refresh_daily_limit() -> int:
@@ -696,6 +694,7 @@ async def reject_user_memory_candidate(candidate_id: int, *, note: Optional[str]
 async def get_personal_memory_context(
     telegram_user_key: str,
     *,
+    chat_id: Optional[int] = None,
     max_facts: int = 6,
     max_chars: Optional[int] = None,
     query_text: Optional[str] = None,
@@ -705,6 +704,19 @@ async def get_personal_memory_context(
 ) -> Optional[str]:
     if not telegram_user_key:
         return None
+
+    if chat_id is not None:
+        lines = await long_memory.recall_group_memory(
+            chat_id, query_text or "", user_key=telegram_user_key, max_records=max_facts,
+        )
+        remaining = max_chars or _personal_memory_context_max_chars()
+        selected = []
+        for line in lines:
+            if len(line) > remaining:
+                continue
+            selected.append(line)
+            remaining -= len(line) + 1
+        return "\n".join(selected) or None
 
     current = await get_user_memory(telegram_user_key)
     candidate_limit = max(max_facts, max_candidate_facts or _personal_memory_candidate_facts())
@@ -798,6 +810,48 @@ async def refresh_user_memory_if_due(
     if not telegram_user_key:
         return None
 
+    # Group replies, candidate extraction, and admin commands share progress.
+    lock = _MEMORY_REFRESH_LOCKS.setdefault(telegram_user_key, asyncio.Lock())
+    async with lock:
+        return await _refresh_user_memory(
+            telegram_user_key=telegram_user_key,
+            latest_display_name=latest_display_name,
+            today_utc=today_utc,
+            model=model,
+            force=force,
+        )
+
+
+async def refresh_group_user_memory(
+    chat_id: int,
+    telegram_user_key: str,
+    *,
+    include_today: bool = False,
+    force: bool = False,
+) -> bool:
+    lock = _MEMORY_REFRESH_LOCKS.setdefault(f"chat:{chat_id}:{telegram_user_key}", asyncio.Lock())
+    async with lock:
+        today = dt.datetime.now(dt.timezone.utc).date()
+        return await long_memory.refresh_group_memory(
+            chat_id,
+            telegram_user_key,
+            today=today,
+            include_today=include_today,
+            force=force,
+            acquire_quota=lambda: _MEMORY_REFRESH_QUOTA.try_acquire(
+                telegram_user_key, limit=_memory_refresh_daily_limit(), today=today,
+            ),
+        )
+
+
+async def _refresh_user_memory(
+    *,
+    telegram_user_key: str,
+    latest_display_name: str,
+    today_utc: Optional[dt.date],
+    model: Optional[str],
+    force: bool,
+) -> Optional[str]:
     today = today_utc or dt.datetime.now(dt.timezone.utc).date()
     default_target_date = _yesterday_utc(today)
     current = await get_user_memory(telegram_user_key)
@@ -825,32 +879,51 @@ async def refresh_user_memory_if_due(
         and not memory_is_empty
         and not candidate_trigger
         and current
+        and current.message_cursor is None
         and current.last_refreshed_date
         and current.last_refreshed_date >= target_date_str
     ):
         return current.memory_text or None
 
-    start_date_exclusive = None if force or memory_is_empty else current.last_refreshed_date if current else None
+    message_cursor = current.message_cursor if current and not force else None
+    start_date_exclusive = (
+        current.last_refreshed_date
+        if current and not force and (message_cursor or not memory_is_empty)
+        else None
+    )
     rows = await get_user_messages_for_memory(
         telegram_user_key,
         start_date_exclusive=start_date_exclusive,
         end_date_inclusive=target_date_str,
-        limit=None if force or memory_is_empty else MAX_SOURCE_MESSAGES,
+        after_message=message_cursor,
+        limit=None if force else MAX_SOURCE_MESSAGES + 1,
     )
 
     if not rows and not pending_candidates:
-        empty_target_date_str = default_target_date.isoformat() if memory_is_empty and not force else target_date_str
         await upsert_user_memory(
             telegram_user_key,
             latest_display_name=latest_display_name,
             memory_text=current.memory_text if current else "",
-            last_refreshed_date=empty_target_date_str,
+            last_refreshed_date=target_date_str,
         )
         return current.memory_text if current and current.memory_text else None
 
-    daily_limit = _memory_refresh_daily_limit()
-    acquired_quota = False
+    # The extra row tells us whether there is still history below the date
+    # cutoff. Persist an exact position when even one message remains.
+    more_messages = not force and len(rows) > MAX_SOURCE_MESSAGES
+    if more_messages:
+        rows = rows[:MAX_SOURCE_MESSAGES]
+
+    messages = _build_memory_messages(
+        display_name=latest_display_name,
+        existing_memory=current.memory_text if current else "",
+        existing_facts=_format_facts_for_prompt(existing_facts),
+        pending_candidates=_format_candidates_for_prompt(pending_candidates),
+        source_messages=_format_messages_for_memory(rows),
+        target_end_date=rows[-1].timestamp[:10] if more_messages else target_date_str,
+    )
     if not force:
+        daily_limit = _memory_refresh_daily_limit()
         if not _MEMORY_REFRESH_QUOTA.try_acquire(
             telegram_user_key,
             limit=daily_limit,
@@ -862,46 +935,34 @@ async def refresh_user_memory_if_due(
                 daily_limit,
             )
             return current.memory_text if current and current.memory_text else None
-        acquired_quota = True
 
-    refresh_completed = False
-    try:
-        source_messages = _format_messages_for_memory(rows)
-        completion = await chat_completion_text(
-            messages=_build_memory_messages(
-                display_name=latest_display_name,
-                existing_memory=current.memory_text if current else "",
-                existing_facts=_format_facts_for_prompt(existing_facts),
-                pending_candidates=_format_candidates_for_prompt(pending_candidates),
-                source_messages=source_messages,
-                target_end_date=target_date_str,
-            ),
-            model=model,
-            temperature=0.2,
-            max_tokens=700,
-        )
-        payload = _parse_memory_refresh_payload(completion, rows)
-        if not payload.memory_text:
-            logger.warning("User memory refresh returned empty content for %s", telegram_user_key)
-            return current.memory_text if current and current.memory_text else None
+    completion = await chat_completion_text(
+        messages=messages,
+        model=model,
+        temperature=0.2,
+        max_tokens=700,
+    )
+    payload = _parse_memory_refresh_payload(completion, rows)
+    if not payload.memory_text:
+        logger.warning("User memory refresh returned empty content for %s", telegram_user_key)
+        return current.memory_text if current and current.memory_text else None
 
-        await archive_user_memory_facts(payload.archive_fact_ids)
-        await upsert_user_memory(
-            telegram_user_key,
-            latest_display_name=latest_display_name,
-            memory_text=payload.memory_text,
-            last_refreshed_date=target_date_str,
-        )
-        await upsert_user_memory_facts(telegram_user_key, payload.facts)
-        await mark_user_memory_candidates_status(
-            [candidate.id for candidate in pending_candidates],
-            "accepted",
-            review_note="consolidated by memory refresh",
-        )
-        refresh_completed = True
-        return payload.memory_text
-    finally:
-        # Failed writes, parsing, and cancellation must release the reservation
-        # just like a provider timeout or an empty response.
-        if acquired_quota and not refresh_completed:
-            _MEMORY_REFRESH_QUOTA.release(telegram_user_key, today=today)
+    visible_fact_ids = {fact.id for fact in existing_facts}
+    await archive_user_memory_facts(
+        telegram_user_key,
+        [fact_id for fact_id in payload.archive_fact_ids if fact_id in visible_fact_ids],
+    )
+    await upsert_user_memory_facts(telegram_user_key, payload.facts)
+    await mark_user_memory_candidates_status(
+        [candidate.id for candidate in pending_candidates],
+        "accepted",
+        review_note="consolidated by memory refresh",
+    )
+    await upsert_user_memory(
+        telegram_user_key,
+        latest_display_name=latest_display_name,
+        memory_text=payload.memory_text,
+        last_refreshed_date=start_date_exclusive if more_messages else target_date_str,
+        message_cursor=(rows[-1].timestamp, rows[-1].id) if more_messages else None,
+    )
+    return payload.memory_text

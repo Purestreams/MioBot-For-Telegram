@@ -59,12 +59,13 @@ from app.reply2message import (
     should_activate_reply,
 )
 from app.rag_embeddings import ensure_fastembed_ready
+from app.long_memory import forget_source, recall_group_memory, should_refresh_soon, wants_history
 from app.user_memory import (
     accept_user_memory_candidate,
     audit_user_memory_texts,
-    extract_user_memory_candidate_from_message,
     get_global_memory_context,
     get_personal_memory_context,
+    refresh_group_user_memory,
     refresh_user_memory_if_due,
     reject_user_memory_candidate,
 )
@@ -77,6 +78,7 @@ from app.database import (
     find_sticker_reply_candidates,
     get_global_memory_facts,
     get_latest_display_name_for_user,
+    get_llm_token_usage,
     list_global_memory_chat_overviews,
     get_prompt_context_parts,
     get_sticker_text,
@@ -120,7 +122,6 @@ from app.main_helpers import (
     _classify_group_reply_trigger,
     _mentions_another_bot_only,
     _STOP_REPLY_RE,
-    _HISTORY_QUERY_RE,
     STOP_REPLY_TEXT,
     _display_name_from_user,
     is_zhihu_answer_url,
@@ -180,7 +181,8 @@ configure_llm(
 TELEGRAM_CAPTION_LIMIT = 1024
 TELEGRAM_TEXT_LIMIT = 4096
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
-_USER_MEMORY_REFRESH_KEYS: set[str] = set()
+_USER_MEMORY_REFRESH_KEYS: set[tuple[int, str]] = set()
+_URGENT_MEMORY_REFRESH_KEYS: set[tuple[int, str]] = set()
 AMBIENT_REPLY_COOLDOWN_SECONDS = max(0, get_runtime_int("AMBIENT_REPLY_COOLDOWN_SECONDS", 180))
 SUPPORT_STATE_TTL_SECONDS = max(60, get_runtime_int("SUPPORT_STATE_TTL_SECONDS", 600))
 STICKER_REPLY_RATIO_WINDOW = max(4, get_runtime_int("STICKER_REPLY_RATIO_WINDOW", 20))
@@ -335,17 +337,17 @@ def _truncate_admin_reply(text: str) -> str:
     return text[: TELEGRAM_TEXT_LIMIT - 3].rstrip() + "..."
 
 
-async def _ensure_admin_private_chat(update: Update) -> bool:
+async def _ensure_admin_private_chat(update: Update, *, commands: str = "memory admin commands") -> bool:
     if not update.message:
         return False
     if not _is_private_chat(update):
-        await update.message.reply_text("Memory admin commands are only available in a private chat.")
+        await update.message.reply_text(f"{commands.capitalize()} are only available in a private chat.")
         return False
     if not _has_configured_admins():
-        await update.message.reply_text("Memory admin commands are disabled. Set TELEGRAM_ADMIN_USER_IDS first.")
+        await update.message.reply_text(f"{commands.capitalize()} are disabled. Set TELEGRAM_ADMIN_USER_IDS first.")
         return False
     if not _is_admin_update(update):
-        await update.message.reply_text("You are not allowed to use memory admin commands.")
+        await update.message.reply_text(f"You are not allowed to use {commands}.")
         return False
     return True
 
@@ -363,7 +365,8 @@ async def handle_memory_admin_help(update: Update, context: ContextTypes.DEFAULT
         "/memory_audit [limit] - inspect malformed summaries (0 = full scan)\n"
         "/memory <telegram_user_id|tg_user:key> - view one user's memory\n"
         "/memory_search <keyword> - search summaries and facts\n"
-        "/memory_refresh <telegram_user_id|tg_user:key> - regenerate one user's memory from history\n"
+        "/memory_refresh <user> [chat_id] - process the next page in one group; omit chat ID for legacy summaries\n"
+        "/memory_forget <chat_id> <telegram_message_id> - remove a stored source and its group memory\n"
         "/memory_set <telegram_user_id|tg_user:key> <text> - replace one user's summary memory\n"
         "/memory_candidates [telegram_user_id|tg_user:key] - list pending memory candidates\n"
         "/memory_accept <candidate_id> - accept a candidate into facts\n"
@@ -406,6 +409,23 @@ async def handle_webadmin_token(update: Update, context: ContextTypes.DEFAULT_TY
             "The token is single-use."
         )
     )
+
+
+async def handle_token_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _ensure_admin_private_chat(update, commands="token usage commands"):
+        return
+    message = update.message
+    if not message:
+        return
+
+    usage = await get_llm_token_usage()
+    lines = ["MioBot Token 用量（1M = 100 万 token）"]
+    for period, tokens in usage.items():
+        millions, remainder = divmod(tokens, 1_000_000)
+        value = f"{millions:,}.{remainder:06d}".rstrip("0").rstrip(".")
+        lines.append(f"{period}: {value}M")
+    lines.append("\n合计所有聊天的文本和图片模型用量；all 从统计启用后累计，仅计入模型返回的用量。")
+    await message.reply_text("\n".join(lines))
 
 
 async def handle_memory_admin_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -535,10 +555,20 @@ async def handle_memory_admin_refresh(update: Update, context: ContextTypes.DEFA
 
     args = _admin_command_args(context)
     if not args:
-        await message.reply_text("Usage: /memory_refresh <telegram_user_id|tg_user:key>")
+        await message.reply_text("Usage: /memory_refresh <telegram_user_id|tg_user:key> [chat_id]")
         return
 
     telegram_user_key = _normalize_admin_memory_key(args[0])
+    if len(args) > 1:
+        chat_id = _parse_chat_id(args[1])
+        if chat_id is None:
+            await message.reply_text("Use a numeric chat ID.")
+            return
+        processed = await refresh_group_user_memory(chat_id, telegram_user_key, force=True)
+        await message.reply_text(
+            "Processed the next batch of group memory." if processed else "No unprocessed messages in this group."
+        )
+        return
     latest_display_name = await get_latest_display_name_for_user(telegram_user_key)
     if not latest_display_name:
         await message.reply_text(f"No message history found for {telegram_user_key}.")
@@ -582,11 +612,27 @@ async def handle_memory_admin_set(update: Update, context: ContextTypes.DEFAULT_
         latest_display_name=latest_display_name or (current.latest_display_name if current else "") or telegram_user_key,
         memory_text=memory_text,
         last_refreshed_date=current.last_refreshed_date if current else None,
+        message_cursor=current.message_cursor if current else None,
     )
     await message.reply_text(
         "Memory summary updated.\n"
         f"key: {telegram_user_key}\n"
         f"summary:\n{_compact_admin_text(memory_text)}"
+    )
+
+
+async def handle_memory_admin_forget_source(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _ensure_admin_private_chat(update) or not update.message:
+        return
+    args = _admin_command_args(context)
+    chat_id = _parse_chat_id(args[0]) if len(args) == 2 else None
+    message_id = _parse_positive_int(args[1]) if len(args) == 2 else None
+    if chat_id is None or message_id is None:
+        await update.message.reply_text("Usage: /memory_forget <chat_id> <telegram_message_id>")
+        return
+    count = await forget_source(chat_id, message_id)
+    await update.message.reply_text(
+        "Removed the source from this bot's history and group memory." if count else "No matching message in this chat."
     )
 
 
@@ -968,6 +1014,7 @@ async def _load_group_reply_memory_context(
     memory_subjects: list[dict[str, str]],
     decision: ReplyActivationDecision,
     query_text: str,
+    historical_query: str = "",
 ) -> list[str]:
     context_lines: list[str] = []
 
@@ -994,6 +1041,7 @@ async def _load_group_reply_memory_context(
         try:
             personal_memory = await get_personal_memory_context(
                 telegram_user_key,
+                chat_id=chat_id,
                 query_text=query_text,
                 intent=decision.conversation_intent,
             )
@@ -1002,6 +1050,13 @@ async def _load_group_reply_memory_context(
                 context_lines.append(f"user_personal_memory: subject={focus_key}; display={subject.get('display') or telegram_user_key}\n{personal_memory}")
         except Exception as exc:
             logger.exception("Failed to read personal memory for %s: %s", telegram_user_key, exc)
+    if historical_query:
+        try:
+            events = await recall_group_memory(chat_id, historical_query)
+            if events:
+                context_lines.append("group_memory_history:\n" + "\n".join(events))
+        except Exception:
+            logger.exception("Failed to recall group memory history for chat %s", chat_id)
     return context_lines
 
 
@@ -1586,13 +1641,16 @@ def _build_help_text() -> str:
         "Extra commands:\n"
         "/med2jpg <request> - Generate a prescription-style MED image\n"
         "/crypto - Show crypto prices and Allez APR snapshots\n\n"
+        "Private admin usage:\n"
+        "/tokens - Show total bot model token usage for 5m, 1h, 7d, 30d, and all time\n\n"
         "Private admin memory tools:\n"
         "/memory_help - Show memory admin commands\n"
         "/memories - List users with memory/history\n"
         "/memory_audit [limit] - Inspect malformed memory summaries (0 = full scan)\n"
         "/memory <user> - View one user's memory\n"
         "/memory_search <keyword> - Search summaries and facts\n"
-        "/memory_refresh <user> - Regenerate memory from history\n"
+        "/memory_refresh <user> [chat_id] - Refresh memory from history\n"
+        "/memory_forget <chat_id> <telegram_message_id> - Remove a stored memory source\n"
         "/memory_set <user> <text> - Replace summary memory\n"
         "/memory_candidates [user] - Review pending memory candidates\n"
         "/memory_accept <id> / /memory_reject <id> - Accept or reject a candidate\n"
@@ -1872,9 +1930,6 @@ async def _handle_group_ai_reply_pipeline(
         telegram_user_key=telegram_user_key,
     )
 
-    if telegram_user_key:
-        _schedule_personal_memory_refresh(context, telegram_user_key, sender_display)
-
     logger.info("Adding message to history for %s", sender_display)
     message_db_id = await add_message(
         chat_id=chat_id,
@@ -1885,13 +1940,10 @@ async def _handle_group_ai_reply_pipeline(
         reply_to_telegram_message_id=reply_to_tg_id,
         reply_to_username=reply_to_username,
     )
-    _schedule_memory_candidate_extraction(
-        context,
-        telegram_user_key=telegram_user_key,
-        message_text=stored_message_text,
-        message_db_id=message_db_id,
-        latest_display_name=sender_display,
-    )
+    if message_db_id is not None and telegram_user_key:
+        _schedule_personal_memory_refresh(
+            context, chat_id, telegram_user_key, include_today=should_refresh_soon(message_text),
+        )
 
     bot_user_id = getattr(getattr(context, "bot", None), "id", None)
     is_reply_to_bot = _is_reply_to_this_bot(update, TELEGRAM_BOT_USERNAME, bot_user_id=bot_user_id)
@@ -1946,11 +1998,12 @@ async def _handle_group_ai_reply_pipeline(
             )
             return
 
+    historical_query = raw_user_text if wants_history(raw_user_text) else ""
     if is_directly_addressed:
         logger.info("User %s directly triggered the bot via %s.", sender_display, trigger_type)
         activation_decision = direct_reply_activation_decision(
             reason=trigger_type,
-            needs_rag=bool(_HISTORY_QUERY_RE.search(message_text)),
+            needs_rag=bool(historical_query),
         )
     else:
         probe_history_messages, _ = await get_prompt_context_parts(
@@ -1990,6 +2043,7 @@ async def _handle_group_ai_reply_pipeline(
             memory_subjects=memory_subjects,
             decision=activation_decision,
             query_text=memory_query,
+            historical_query=historical_query,
         )
     )
     merged_additional_context.extend(reply_activation_decision_context_lines(activation_decision))
@@ -2008,7 +2062,7 @@ async def _handle_group_ai_reply_pipeline(
         activation_decision.rag_query_hint or message_text,
         additional_context=merged_additional_context,
         sender_display=sender_display,
-    ) if activation_decision.needs_rag else ""
+    ) if activation_decision.needs_rag or historical_query else ""
     history_messages, rag_related_messages = await get_prompt_context_parts(
         chat_id,
         query=rag_query,
@@ -2161,74 +2215,39 @@ def _schedule_background_task(context: Optional[ContextTypes.DEFAULT_TYPE], coro
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
-async def _extract_memory_candidate_background(
-    *,
-    telegram_user_key: str,
-    message_text: str,
-    message_db_id: Optional[int],
-    latest_display_name: str,
-) -> None:
+async def _refresh_user_memory_background(chat_id: int, telegram_user_key: str, *, include_today: bool) -> None:
+    key = (chat_id, telegram_user_key)
     try:
-        candidate_id = await extract_user_memory_candidate_from_message(
-            telegram_user_key=telegram_user_key,
-            message_text=message_text,
-            message_id=message_db_id,
-        )
-        if candidate_id is not None:
-            await refresh_user_memory_if_due(
-                telegram_user_key=telegram_user_key,
-                latest_display_name=latest_display_name,
-            )
-    except Exception as exc:
-        logger.exception("Background memory candidate extraction failed for %s: %s", telegram_user_key, exc)
-
-
-def _schedule_memory_candidate_extraction(
-    context: Optional[ContextTypes.DEFAULT_TYPE],
-    *,
-    telegram_user_key: Optional[str],
-    message_text: str,
-    message_db_id: Optional[int],
-    latest_display_name: str,
-) -> None:
-    if not telegram_user_key or message_db_id is None or not message_text.strip():
-        return
-    _schedule_background_task(
-        context,
-        _extract_memory_candidate_background(
-            telegram_user_key=telegram_user_key,
-            message_text=message_text,
-            message_db_id=message_db_id,
-            latest_display_name=latest_display_name,
-        ),
-    )
-
-
-async def _refresh_user_memory_background(telegram_user_key: str, latest_display_name: str) -> None:
-    try:
-        await refresh_user_memory_if_due(
-            telegram_user_key=telegram_user_key,
-            latest_display_name=latest_display_name,
-        )
-    except Exception as exc:
-        logger.exception("Background personal memory refresh failed for %s: %s", telegram_user_key, exc)
+        await refresh_group_user_memory(chat_id, telegram_user_key, include_today=include_today)
+        while key in _URGENT_MEMORY_REFRESH_KEYS:
+            _URGENT_MEMORY_REFRESH_KEYS.discard(key)
+            await refresh_group_user_memory(chat_id, telegram_user_key, include_today=True)
+    except Exception:
+        logger.exception("Background memory refresh failed in chat %s for %s", chat_id, telegram_user_key)
     finally:
-        _USER_MEMORY_REFRESH_KEYS.discard(telegram_user_key)
+        _USER_MEMORY_REFRESH_KEYS.discard(key)
+        _URGENT_MEMORY_REFRESH_KEYS.discard(key)
 
 
 def _schedule_personal_memory_refresh(
     context: Optional[ContextTypes.DEFAULT_TYPE],
-    telegram_user_key: Optional[str],
-    latest_display_name: str,
+    chat_id: int,
+    telegram_user_key: str,
+    *,
+    include_today: bool = False,
 ) -> None:
-    if not telegram_user_key or telegram_user_key in _USER_MEMORY_REFRESH_KEYS:
+    key = (chat_id, telegram_user_key)
+    if key in _USER_MEMORY_REFRESH_KEYS:
+        if include_today:
+            _URGENT_MEMORY_REFRESH_KEYS.add(key)
         return
-    _USER_MEMORY_REFRESH_KEYS.add(telegram_user_key)
+    _USER_MEMORY_REFRESH_KEYS.add(key)
     _schedule_background_task(
         context,
         _refresh_user_memory_background(
+            chat_id=chat_id,
             telegram_user_key=telegram_user_key,
-            latest_display_name=latest_display_name,
+            include_today=include_today,
         ),
     )
 
@@ -2370,14 +2389,15 @@ async def handle_text_for_youtube_or_group(update: Update, context: ContextTypes
         video_urls.insert(0, legacy_video_url)
 
     if video_urls:
-        if len(video_urls) > MAX_MEDIA_LINKS_PER_MESSAGE:
-            total_links = len(video_urls)
+        total_links = len(video_urls)
+        truncated = total_links > MAX_MEDIA_LINKS_PER_MESSAGE
+        if truncated:
             video_urls = video_urls[:MAX_MEDIA_LINKS_PER_MESSAGE]
             await update.message.reply_text(
                 f"Processing the first {MAX_MEDIA_LINKS_PER_MESSAGE} of {total_links} supported links."
             )
         status_messages = []
-        for index, video_url in enumerate(video_urls):
+        for video_url in video_urls:
             status_text = (
                 "Parsing your Zhihu link, please wait a moment..."
                 if is_zhihu_answer_url(video_url)
@@ -2395,7 +2415,7 @@ async def handle_text_for_youtube_or_group(update: Update, context: ContextTypes
                 video_urls=video_urls,
                 sender_display=sender_display,
                 status_messages=status_messages,
-                delete_source_message=True,
+                delete_source_message=not truncated,
             ),
         )
         return
@@ -2605,6 +2625,7 @@ def register_handlers(application: Application) -> None:
     # on different commands - answer in Telegram
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", handle_help))
+    application.add_handler(CommandHandler("tokens", handle_token_usage, filters=filters.ChatType.PRIVATE))
 
     # Memory administration commands
     application.add_handler(CommandHandler("memory_help", handle_memory_admin_help, filters=filters.ChatType.PRIVATE))
@@ -2613,6 +2634,7 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CommandHandler("memory", handle_memory_admin_view, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler("memory_search", handle_memory_admin_search, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler("memory_refresh", handle_memory_admin_refresh, filters=filters.ChatType.PRIVATE))
+    application.add_handler(CommandHandler("memory_forget", handle_memory_admin_forget_source, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler("memory_set", handle_memory_admin_set, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler("memory_candidates", handle_memory_admin_candidates, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler("memory_accept", handle_memory_admin_accept, filters=filters.ChatType.PRIVATE))

@@ -33,9 +33,9 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 import requests
 
 try:
-    from app.runtime_config import get_runtime_value
+    from app.runtime_config import CONFIG_DIR, get_runtime_value
 except ImportError:  # pragma: no cover - direct execution from app/ still works
-    from runtime_config import get_runtime_value
+    from runtime_config import CONFIG_DIR, get_runtime_value
 
 CHROME_VERSION = '145'
 DEFAULT_USER_AGENT = (
@@ -61,6 +61,7 @@ IMAGE_DOWNLOAD_HEADERS = {
     'Accept-Language': DEFAULT_HEADERS['Accept-Language'],
 }
 DEFAULT_COOKIE_FILE = os.path.join('config', 'zhihu_cookies.txt')
+LOCAL_COOKIE_FILE = CONFIG_DIR / 'zhihu_cookies.local.txt'
 ANSWER_INCLUDE = 'content,voteup_count,comment_count,created_time,updated_time,author,question'
 QUESTION_ANSWERS_INCLUDE = 'data[*].question'
 LOGIN_COOKIE_NAMES = frozenset({'z_c0'})
@@ -152,7 +153,10 @@ def load_cookie_dict_from_file(cookie_file):
 
 def resolve_cookie_config(cookie=None, cookie_file=None):
     configured_cookie = cookie or get_runtime_value('ZHIHU_COOKIE')
-    configured_file = cookie_file or get_runtime_value('ZHIHU_COOKIE_FILE') or DEFAULT_COOKIE_FILE
+    configured_file = cookie_file or get_runtime_value('ZHIHU_COOKIE_FILE')
+    if not configured_file and not configured_cookie and LOCAL_COOKIE_FILE.is_file():
+        configured_file = LOCAL_COOKIE_FILE
+    configured_file = configured_file or DEFAULT_COOKIE_FILE
     if configured_file and os.path.isfile(configured_file):
         return load_cookie_dict_from_file(configured_file), f'file:{configured_file}'
     if configured_cookie:

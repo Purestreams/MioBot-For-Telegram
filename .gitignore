@@ -225,4 +225,7 @@ output/prescription*
 *.mp4.part
 output/*
 
+/config/zhihu_cookies.local.txt
+/config/.zhihu-cookies-*.tmp
+
 .DS_Store

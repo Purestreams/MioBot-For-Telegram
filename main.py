@@ -15,9 +15,10 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import quote
 
+from PIL import Image
 from telegram import InputMediaPhoto, Update
 from telegram.constants import ParseMode
-from telegram.error import Conflict
+from telegram.error import Conflict, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 
@@ -1444,8 +1445,21 @@ async def _handle_twitter_media_message(
     return True
 
 
-async def _send_zhihu_image_media(*, context, chat_id, image_media) -> None:
-    """Send extracted Zhihu images as photo albums, with large-image fallback."""
+def _fits_telegram_photo(payload: bytes, content_type: str) -> bool:
+    if len(payload) > 10 * 1024 * 1024:
+        return False
+    if content_type and content_type not in {"image/jpeg", "image/png", "image/gif", "image/webp"}:
+        return False
+    try:
+        with Image.open(io.BytesIO(payload)) as image:
+            width, height = image.size
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return False
+    return width + height <= 10_000 and max(width, height) <= 20 * min(width, height)
+
+
+async def _send_zhihu_image_media(*, context, chat_id, image_media) -> int:
+    """Send valid photos in albums and out-of-limit images as original files."""
     photo_media = []
     document_media = []
     for item in image_media or []:
@@ -1456,30 +1470,33 @@ async def _send_zhihu_image_media(*, context, chat_id, image_media) -> None:
         image_buffer = io.BytesIO(payload)
         image_buffer.name = filename
         content_type = str(item.get("content_type") or "").split(";", 1)[0].lower() if isinstance(item, dict) else ""
-        photo_compatible = not content_type or content_type in {"image/jpeg", "image/png", "image/gif", "image/webp"}
-        if len(payload) <= 10 * 1024 * 1024 and photo_compatible:
+        if _fits_telegram_photo(payload, content_type):
             photo_media.append(image_buffer)
         else:
             document_media.append(image_buffer)
 
+    failed = 0
     for start in range(0, len(photo_media), 10):
         batch = photo_media[start:start + 10]
-        if len(batch) == 1:
-            await context.bot.send_photo(
-                chat_id=chat_id,
-                photo=batch[0],
-            )
-            continue
-        await context.bot.send_media_group(
-            chat_id=chat_id,
-            media=[InputMediaPhoto(media=image_buffer) for image_buffer in batch],
-        )
+        try:
+            if len(batch) == 1:
+                await context.bot.send_photo(chat_id=chat_id, photo=batch[0])
+            else:
+                await context.bot.send_media_group(
+                    chat_id=chat_id,
+                    media=[InputMediaPhoto(media=image_buffer) for image_buffer in batch],
+                )
+        except TelegramError:
+            failed += len(batch)
+            logger.exception("Failed to send %s Zhihu photos", len(batch))
 
     for image_buffer in document_media:
-        await context.bot.send_document(
-            chat_id=chat_id,
-            document=image_buffer,
-        )
+        try:
+            await context.bot.send_document(chat_id=chat_id, document=image_buffer)
+        except TelegramError:
+            failed += 1
+            logger.exception("Failed to send a Zhihu image as a document")
+    return failed
 
 
 async def _handle_zhihu_link_message(
@@ -1550,12 +1567,26 @@ async def _handle_zhihu_link_message(
         disable_web_page_preview=True,
     )
 
+    failed_images = max(0, len(image_urls) - len(image_media))
     if image_media:
-        await _send_zhihu_image_media(
-            context=context,
-            chat_id=update.effective_chat.id,
-            image_media=image_media,
-        )
+        try:
+            failed_images += await _send_zhihu_image_media(
+                context=context,
+                chat_id=update.effective_chat.id,
+                image_media=image_media,
+            )
+        except Exception:
+            failed_images += len(image_media)
+            logger.exception("Zhihu text was sent but image processing failed")
+
+    if failed_images:
+        try:
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=f"知乎正文已发送，另有 {failed_images} 张图片未能发送。",
+            )
+        except TelegramError:
+            logger.exception("Failed to notify chat of missing Zhihu images")
 
     await _delete_message_if_exists(status_message)
     if delete_source_message:

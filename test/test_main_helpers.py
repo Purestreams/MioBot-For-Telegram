@@ -1,5 +1,9 @@
 import asyncio
+import io
 from types import SimpleNamespace
+
+from PIL import Image
+from telegram.error import BadRequest
 
 import main
 import pytest
@@ -485,7 +489,15 @@ def test_handle_zhihu_link_message_sends_text_and_persists_content(monkeypatch):
     assert message.deleted is True
 
 
-def test_handle_zhihu_link_message_sends_extracted_images_after_text(monkeypatch):
+def _png_bytes(width, height):
+    output = io.BytesIO()
+    with Image.new("1", (width, height)) as image:
+        image.save(output, "PNG")
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("album_fails", [False, True])
+def test_handle_zhihu_link_message_sends_extracted_images_after_text(monkeypatch, album_fails):
     class _FakeMessage:
         def __init__(self):
             self.text = "see https://www.zhihu.com/question/1/answer/2"
@@ -511,6 +523,9 @@ def test_handle_zhihu_link_message_sends_extracted_images_after_text(monkeypatch
 
         async def send_media_group(self, **kwargs):
             self.media_groups.append(kwargs)
+            assert len(self.messages) == 1  # The text must have arrived first.
+            if album_fails:
+                raise BadRequest("album rejected")
 
         async def send_document(self, **kwargs):
             self.documents.append(kwargs)
@@ -528,6 +543,7 @@ def test_handle_zhihu_link_message_sends_extracted_images_after_text(monkeypatch
     async def fake_to_thread(func, *args, **kwargs):
         return func(*args, **kwargs)
 
+    long_image = _png_bytes(1220, 15165)
     monkeypatch.setattr(
         main,
         "parse_zhihu_link",
@@ -540,6 +556,7 @@ def test_handle_zhihu_link_message_sends_extracted_images_after_text(monkeypatch
             "image_urls": [
                 "https://picx.zhimg.com/one",
                 "https://picx.zhimg.com/two",
+                "https://picx.zhimg.com/long",
             ],
         },
     )
@@ -547,8 +564,9 @@ def test_handle_zhihu_link_message_sends_extracted_images_after_text(monkeypatch
         main,
         "download_zhihu_image_media",
         lambda urls: [
-            {"content": b"image-one", "filename": "one.jpg"},
-            {"content": b"image-two", "filename": "two.jpg"},
+            {"content": _png_bytes(40, 50), "filename": "one.png", "content_type": "image/png"},
+            {"content": _png_bytes(50, 40), "filename": "two.png", "content_type": "image/png"},
+            {"content": long_image, "filename": "long.png", "content_type": "image/png"},
         ],
     )
     monkeypatch.setattr(main.asyncio, "to_thread", fake_to_thread)
@@ -575,12 +593,17 @@ def test_handle_zhihu_link_message_sends_extracted_images_after_text(monkeypatch
     )
 
     assert handled is True
-    assert len(bot.messages) == 1
+    assert len(bot.messages) == (2 if album_fails else 1)
     assert bot.messages[0]["disable_web_page_preview"] is True
     assert len(bot.media_groups) == 1
     assert len(bot.media_groups[0]["media"]) == 2
     assert bot.photos == []
-    assert bot.documents == []
+    assert len(bot.documents) == 1
+    original = bot.documents[0]["document"]
+    assert original.name == "long.png"
+    assert original.read() == long_image
+    if album_fails:
+        assert bot.messages[1]["text"] == "知乎正文已发送，另有 2 张图片未能发送。"
     assert status.deleted is True
     assert message.deleted is True
 
@@ -603,16 +626,18 @@ def test_send_zhihu_image_media_chunks_albums_and_falls_back_for_large_images():
 
     bot = _FakeBot()
     context = SimpleNamespace(bot=bot)
+    small_image = _png_bytes(40, 40)
     image_media = [
-        {"content": f"image-{index}".encode(), "filename": f"image-{index}.jpg"}
+        {"content": small_image, "filename": f"image-{index}.png"}
         for index in range(11)
     ]
-    image_media.append(
+    image_media.extend([
         {
             "content": b"x" * (10 * 1024 * 1024 + 1),
             "filename": "large.jpg",
-        }
-    )
+        },
+        {"content": _png_bytes(10, 201), "filename": "narrow.png"},
+    ])
 
     asyncio.run(
         main._send_zhihu_image_media(
@@ -625,8 +650,7 @@ def test_send_zhihu_image_media_chunks_albums_and_falls_back_for_large_images():
     assert len(bot.media_groups) == 1
     assert len(bot.media_groups[0]["media"]) == 10
     assert len(bot.photos) == 1
-    assert len(bot.documents) == 1
-    assert bot.documents[0]["document"].name == "large.jpg"
+    assert [call["document"].name for call in bot.documents] == ["large.jpg", "narrow.png"]
 
 
 def test_handle_twitter_media_message_persists_semantic_tweet_content(monkeypatch):

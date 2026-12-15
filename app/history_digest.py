@@ -129,7 +129,7 @@ def _render(by_day):
 
 def _digest(chat_id: int, period: QueryTime, exclude_id: int | None, overview: bool,
             deadline: float | None = None, exclude_telegram: int | None = None) -> Digest:
-    bounds = utc_bounds(period.start, period.end)
+    bounds = utc_bounds(period.start, period.end, evening=period.evening)
     days = (dt.date.fromisoformat(period.end) - dt.date.fromisoformat(period.start)).days + 1
     with closing(sqlite3.connect(database._db_file_path(), timeout=5)) as db:
         if deadline is not None:
@@ -149,6 +149,8 @@ def _digest(chat_id: int, period: QueryTime, exclude_id: int | None, overview: b
         header = (f"group_memory_history: {period.start} through {period.end} (Hong Kong), "
                   f"{total} stored messages, {len(counts)}/{days} days with records. "
                   "Missing days are unknown. Never infer activity from other dates.")
+        if period.evening:
+            header += " Evening only: 18:00 to midnight (Hong Kong)."
         if not total or not overview:
             return Digest(total, len(counts), days, header)
         cached = dict(db.execute("""SELECT day, sources FROM history_daily
@@ -159,15 +161,15 @@ def _digest(chat_id: int, period: QueryTime, exclude_id: int | None, overview: b
         for day in counts:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError
-            start, stop = utc_bounds(day, day)
-            if day in cached:
+            start, stop = utc_bounds(day, day, evening=period.evening)
+            if not period.evening and day in cached:
                 selected = json.loads(cached[day])
             else:
                 rows = db.execute("""SELECT id, content, reply_to_db_message_id
                     FROM messages WHERE chat_id=? AND timestamp>=? AND timestamp<? AND username!=?
                     ORDER BY timestamp,id""", (chat_id, start, stop, database.BOT_HISTORY_USERNAME)).fetchall()
                 selected = _daily([row for row in rows if row[0] != exclude_id])
-                if not any(row[0] == exclude_id for row in rows):
+                if not period.evening and not any(row[0] == exclude_id for row in rows):
                     updates.append((chat_id, day, json.dumps(selected)))
             scores = dict(selected)
             by_day[day] = []

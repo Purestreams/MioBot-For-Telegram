@@ -6,6 +6,25 @@ from calendar import monthrange
 from dataclasses import dataclass
 
 HK = dt.timezone(dt.timedelta(hours=8))
+# Normalize explicit numeric dates before looking for relative years. Do not
+# interpret arbitrary decimals, versions or embedded numeric identifiers as dates.
+_NUMERIC = re.compile(
+    r"(?<![a-zA-Z0-9_./])(?:(?P<full>(?:19|20)\d{2})(?P<sep>[./-]?)(?P<m>\d{1,2})(?P=sep)(?P<d>\d{1,2})"
+    r"|(?P<relative>去年|前年|今年|\d{4}年)\s*(?P<rm>\d{1,2})[./](?P<rd>\d{1,2}))"
+    r"(?![a-zA-Z0-9_]|[./]\d)(?:\s*[号號日])?"
+)
+
+
+def _normalize_dates(query: str) -> str:
+    def expand(m):
+        if m["relative"]:
+            return f'{m["relative"]}{m["rm"]}月{m["rd"]}日'
+        if not m["sep"] and len(m["m"] + m["d"]) != 4:
+            return m[0]
+        return f'{m["full"]}年{m["m"]}月{m["d"]}日'
+    return _NUMERIC.sub(expand, query)
+
+
 _DATE = re.compile(
     r"(?<!\d)(?:(?:(?P<year>\d{4}年|今年|去年|前年)\s*)?"
     r"(?P<month>\d{1,2}|[一二三四五六七八九十]{1,3})\s*月(?!前)"
@@ -31,6 +50,8 @@ class QueryTime:
     end: str
     topic: str
     events_only: bool = False
+    evening: bool = False
+    partial: bool = False
 
 
 def asks_about_events(query: str) -> bool:
@@ -38,13 +59,14 @@ def asks_about_events(query: str) -> bool:
 
 
 def has_time_expression(query: str) -> bool:
+    query = _normalize_dates(query)
     return bool(_DATE.search(query) or _RELATIVE.search(query))
 
 
-def utc_bounds(start: str, end: str) -> tuple[str, str]:
+def utc_bounds(start: str, end: str, *, evening: bool = False) -> tuple[str, str]:
     # SQLite stores UTC seconds. Use an exclusive upper bound for fractional timestamps.
     midnight = dt.datetime.fromisoformat
-    return (str(midnight(start) - dt.timedelta(hours=8)), str(midnight(end) + dt.timedelta(hours=16)))
+    return (str(midnight(start) + dt.timedelta(hours=10 if evening else -8)), str(midnight(end) + dt.timedelta(hours=16)))
 
 
 def _number(text: str) -> int:
@@ -65,7 +87,7 @@ def _year(token: str, today: dt.date) -> int:
 
 
 def _month(year: int, month: int, day: int | None = None):
-    return dt.date(year, month, day or 1), dt.date(year, month, day if day is not None else monthrange(year, month)[1])
+    return dt.date(year, month, day if day is not None else 1), dt.date(year, month, day if day is not None else monthrange(year, month)[1])
 
 
 def _calendar(match, today, inherited=None):
@@ -133,7 +155,7 @@ def comparison_periods(query: str, *, today: dt.date | None = None) -> tuple[Que
     if not re.search(r"对比|比較|比较|区别|區別|差别|不同|差異|差异|相比|compare|versus", query, re.I):
         return ()
     today = today or dt.datetime.now(HK).date()
-    matches = list(_DATE.finditer(query))
+    matches = list(_DATE.finditer(_normalize_dates(query)))
     if len(matches) != 2 or any(m["day"] or m["iso"] for m in matches):
         return ()
     try:
@@ -152,6 +174,7 @@ def comparison_periods(query: str, *, today: dt.date | None = None) -> tuple[Que
 def resolve_query_time(query: str, *, today: dt.date | None = None) -> QueryTime | None:
     today = today or dt.datetime.now(HK).date()
     try:
+        query = _normalize_dates(query)
         # Prefer a full calendar expression over its relative-year prefix.
         matches = (m for m in (_DATE.search(query), _RELATIVE.search(query)) if m)
         match = min(matches, key=lambda m: m.start(), default=None)
@@ -175,7 +198,17 @@ def resolve_query_time(query: str, *, today: dt.date | None = None) -> QueryTime
                 return None
         if end < start or start.year < 2 or end.year > 9998:
             return None
-        topic = (query[:match.start()] + " " + query[stop:]).strip()
-        return QueryTime(start.isoformat(), end.isoformat(), topic, asks_about_events(query))
+        tail = query[stop:]
+        evening = start == end and re.match(r"\s*(晚上|晚间|晚間|夜晚)", tail)
+        if evening:
+            tail = tail[evening.end():]
+        # An unresolved qualifier after a year/month is a bound for the
+        # agent's search, never a claim that the whole period was requested.
+        partial = start != end and bool(re.match(
+            r"\s*(?:国庆|國慶|春节|春節|中秋|元旦|圣诞|聖誕|端午|清明|五一|第.+?[周週]|[上下中]旬|月底|月初|初|末|底|[0-9]{1,2}[./月])",
+            tail))
+        topic = (query[:match.start()] + " " + tail).strip()
+        return QueryTime(start.isoformat(), end.isoformat(), topic, asks_about_events(query),
+                         evening=bool(evening), partial=partial)
     except (KeyError, ValueError, OverflowError):
         return None

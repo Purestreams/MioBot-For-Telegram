@@ -52,6 +52,7 @@ class Scope:
     chat_id: int
     exclude_id: int | None
     exclude_telegram: int | None = None
+    evening: bool = False
 
 
 def validate(name, args):
@@ -106,7 +107,7 @@ def _filters(scope, args):
     for key, op, idx in (("start", ">=", 0), ("end", "<", 1)):
         if key in args:
             where += f" AND m.timestamp {op} ?"
-            params.append(utc_bounds(args[key], args[key])[idx])
+            params.append(utc_bounds(args[key], args[key], evening=scope.evening)[idx])
     return where, params
 
 
@@ -219,11 +220,14 @@ def _read(scope, name, args, embedding, deadline):
 
 async def execute(scope, name, args):
     validate(name, args)
+    coverage = {key: args[key] for key in DATES if key in args}
+    if scope.evening:
+        coverage["hours_hk"] = "18:00–24:00"
     if name == "get_summary":
-        period = QueryTime(args["start"], args["end"], "")
+        period = QueryTime(args["start"], args["end"], "", evening=scope.evening)
         digest = await history_digest(scope.chat_id, period, exclude_id=scope.exclude_id, overview=True,
                                       deadline=time.monotonic() + 3, exclude_telegram=scope.exclude_telegram)
-        return asdict(digest)
+        return {**coverage, **asdict(digest)}
     embedding = None
     if query := args.get("query"):
         try:
@@ -234,4 +238,4 @@ async def execute(scope, name, args):
                 args = dict(args, keywords=[query])
     rows = await asyncio.to_thread(_read, scope, name, args, embedding, time.monotonic() + 3)
     limit = args.get("limit", 20 if name == "search_messages" else 50)
-    return {"messages": rows[:limit], "returned": min(len(rows), limit), "truncated": len(rows) > limit}
+    return {**coverage, "messages": rows[:limit], "returned": min(len(rows), limit), "truncated": len(rows) > limit}

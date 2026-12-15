@@ -2113,14 +2113,16 @@ async def _handle_group_ai_reply_pipeline(
     async def legacy_reply():
         nonlocal history_notice
         extra = list(merged_additional_context)
-        if comparison:
+        if comparison or (period and period.partial):
+            return "请告诉我要查的具体起止日期，方便我准确回顾。"
+        if period and period.evening and not overview:
             return agent.UNAVAILABLE
         if period:
             try:
                 digest = await history_digest(chat_id, period, exclude_id=message_db_id)
                 extra.append(digest.context)
                 if overview and not digest.total:
-                    history_notice = f"这个群在 {period.start} 到 {period.end} 没有保存的聊天记录，无法回顾这段时间。"
+                    history_notice = agent.empty_period_notice(period)
             except Exception:
                 logger.exception("History coverage unavailable for chat %s", chat_id)
                 if overview:
@@ -2167,7 +2169,8 @@ async def _handle_group_ai_reply_pipeline(
         history_notice = generated_reply = "没能确定要查的日期，请用具体的年月日或起止日期。"
     elif get_runtime_bool("AGENT_ENABLED", True):
         agent_ctx = agent.AgentContext(
-            agent_tools.Scope(chat_id, message_db_id, getattr(update.message, "message_id", None)),
+            agent_tools.Scope(chat_id, message_db_id, getattr(update.message, "message_id", None),
+                              evening=bool(period and period.evening)),
             raw_user_text or message_text, bool(historical_query), comparison=comparison,
             period=period, overview=overview,
         )
@@ -2179,8 +2182,8 @@ async def _handle_group_ai_reply_pipeline(
             ))
         if historical_query:
             extra.extend(f"Search user_key for {s['key']}: {s['telegram_user_key']}" for s in memory_subjects)
-        if period:
-            extra.append(f"Calendar hint (verify against the question): {period.start} to {period.end}")
+        if period and not period.partial:
+            extra.append(f"Calendar bounds (Hong Kong): {period.start} to {period.end}")
         if overview or comparison:
             history = [f"{sender_display}: {message_text}"]
         else:

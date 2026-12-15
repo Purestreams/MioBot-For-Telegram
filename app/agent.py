@@ -1,9 +1,10 @@
 """Bounded tool loop for the existing group reply generator."""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 import logging
+import re
 import time
 
 from app import agent_tools
@@ -22,7 +23,10 @@ Use get_summary for broad recaps, search_messages for topics or people, get_cont
 Use literal keywords for names and identifiers. Semantic matches are leads, not proof of exact wording.
 If needed retry with different terms. Cite dates and message IDs for historical claims.
 Only use evidence from the requested period. Recent chat can clarify references but cannot prove past events.
-No matches or missing coverage means insufficient evidence. Do not invent details or report estimates as counts.
+Only get_summary.total=0 for the exact requested interval proves no stored records for that interval.
+A search miss or a missing excerpt is not an empty day. Query the exact day before making day-specific claims.
+When a tool reports a range mismatch, correct the dates and retry. Never invent details or report estimates as counts.
+For holidays and approximate periods choose a sensible narrow interval and state its dates in the answer.
 Compute inclusive dates in Hong Kong. Week starts Monday. 最近一个月 starts one calendar month ago.
 For comparisons call tools separately for both periods, matching elapsed days of incomplete months.
 If a date is ambiguous or impossible, ask for clarification. Return final JSON with reply_content and support_level."""
@@ -76,11 +80,14 @@ async def _invoke(ctx, name, args, periods):
         ranges = (ctx.period,) if ctx.period else ctx.comparison
         rows = data["messages"]
         def in_range(row):
-            return any(p.start <= row["time"][:10] <= p.end for p in ranges)
+            return any(p.start <= row["time"][:10] <= p.end and
+                       (not p.evening or row["time"][11:16] >= "18:00") for p in ranges)
         # The first row is the requested anchor. Its neighbours cannot substitute for it.
+        if rows:
+            ranges = tuple(p for p in ranges if p.start <= rows[0]["time"][:10] <= p.end)
         rows = [r for r in rows if in_range(r)] if rows and in_range(rows[0]) else []
         return dict(data, messages=rows, returned=len(rows))
-    if name != "search_messages" or args.get("sender") or args.get("exclude_keywords"):
+    if ctx.scope.evening or name != "search_messages" or args.get("sender") or args.get("exclude_keywords"):
         return data
     topic = args.get("query") or " ".join(args.get("keywords", []))
     if not topic or not ctx.historical or ("start" in args) != ("end" in args):
@@ -103,6 +110,57 @@ async def _invoke(ctx, name, args, periods):
     return data
 
 
+_DENIES_RECORDS = re.compile(
+    r"(?:没(?:有)?|沒有|无|無|找不到|未找到|查不到|没有找到|沒找到|不存在|(?<!\d)0\s*条).{0,12}(?:记录|紀錄|記錄|消息|聊天|发言)"
+    r"|(?:没人|沒人|没有人|无人).{0,6}(?:说话|发言|聊天)|(?:聊天记录|消息数).{0,5}(?:为零|是零|为0)"
+    r"|\bno (?:stored |chat )?(?:messages|records|logs)\b", re.I,
+)
+
+
+def empty_period_notice(period):
+    label = "（香港时间 18:00 至午夜）" if period.evening else ""
+    return f"这个群在 {period.start} 到 {period.end}{label} 没有保存的聊天记录。"
+
+
+def _denies_coverage(text):
+    # A quoted source or a failed topic search makes no claim about archive coverage.
+    try:
+        content = json.loads(text)
+        if isinstance(content, dict):
+            text = str(content.get("reply_content", ""))
+    except (ValueError, TypeError):
+        pass
+    text = re.sub(r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"|‘[^’]*’', "", text)
+    return any(not re.search(r"关于|有关|相关|提到|涉及|关键词|關於|相關", m[0])
+               for m in _DENIES_RECORDS.finditer(text))
+
+
+def _check_period(ctx, name, args):
+    """Never broaden a model request. Return a repair hint for an incompatible interval."""
+    if ctx.period and ctx.period.partial and name != "get_summary":
+        return {"error": "First resolve the narrower interval using get_summary"}
+    if name == "get_context":
+        return None
+    p = ctx.period
+    if ctx.comparison:
+        allowed = [(r.start, r.end) for r in ctx.comparison]
+        if (args.get("start"), args.get("end")) not in allowed:
+            return {"error": "Use one of the comparison intervals", "allowed": allowed}
+    if not p:
+        return None
+    if not p.partial:
+        args.setdefault("start", p.start)
+        args.setdefault("end", p.end)
+    a, b = args.get("start"), args.get("end")
+    exact = (a, b) == (p.start, p.end)
+    if not a or not b or not p.start <= a <= b <= p.end or (p.partial and exact) or (
+            ctx.overview and name == "get_summary" and not p.partial and not exact):
+        return {"error": "Use a narrower interval for the requested occasion" if p.partial
+                else "Retry inside the requested dates; recap the full requested interval",
+                "start_bound": p.start, "end_bound": p.end}
+    return None
+
+
 async def run(ctx, messages, complete, **options):
     started = time.monotonic()
     ctx.deadline = started + BUDGET
@@ -112,9 +170,15 @@ async def run(ctx, messages, complete, **options):
     calls = 0
     seen, periods = set(), set()
     evidence = failed = False
-    recap_pending = bool(ctx.overview)
+    recap_pending = bool(ctx.overview or (ctx.period and ctx.period.partial))
+    totals = {}
+    challenged = False
     missing = {(p.start, p.end) for p in ctx.comparison}
-    if ctx.overview and ctx.period:
+    if ctx.period and ctx.period.partial:
+        messages.insert(-1, {"role": "system", "content":
+                        f"Only the outer bounds {ctx.period.start} to {ctx.period.end} are known. "
+                        "Resolve the occasion from the question and call get_summary for a narrower interval."})
+    elif ctx.overview and ctx.period:
         messages.insert(-1, {"role": "system", "content":
                         f"Use get_summary for exactly {ctx.period.start} through {ctx.period.end} inclusive."})
     if missing:
@@ -133,11 +197,15 @@ async def run(ctx, messages, complete, **options):
         logger.info("agent round=%d tools=%d elapsed_ms=%d", turn + 1, len(requests), (time.monotonic()-started)*1000)
         if not requests:
             if missing:
+                if any(totals.get(pair) == 0 for pair in missing):
+                    return NO_EVIDENCE
                 if turn == 0 or (not final and len(missing) == 1 and turn < 3):
                     messages.append({"role": "system", "content": "Still need evidence for " + _json(sorted(missing))})
                     continue
                 return UNAVAILABLE if failed else NO_EVIDENCE
             if recap_pending:
+                if ctx.period and not ctx.period.partial and totals.get((ctx.period.start, ctx.period.end)) == 0:
+                    return empty_period_notice(ctx.period)
                 if turn == 0:
                     messages.insert(-1, {"role": "system", "content": "Call get_summary before recapping."})
                     continue
@@ -152,6 +220,17 @@ async def run(ctx, messages, complete, **options):
                 return UNAVAILABLE if failed else NO_EVIDENCE
             if not ctx.used and not response.content:
                 raise AgentUnavailable
+            if ctx.used and _denies_coverage(response.content or ""):
+                if not challenged and not final:
+                    challenged = True
+                    messages.append({"role": "system", "content":
+                                     "Do not claim missing records. Summarize the retrieved evidence or state "
+                                     "only that the specific topic was not found. Check the exact day if needed."})
+                    continue
+                if ctx.period and (n := totals.get((ctx.period.start, ctx.period.end))):
+                    label = " 晚上" if ctx.period.evening else ""
+                    return f"这段时间{label}有 {n} 条群聊记录，暂时无法确认你问的具体内容。"
+                return NO_EVIDENCE
             return response.content or UNAVAILABLE
         if final or not isinstance(requests, list) or calls + len(requests) > MAX_CALLS:
             return UNAVAILABLE
@@ -172,22 +251,22 @@ async def run(ctx, messages, complete, **options):
             tick = time.monotonic()
             if remaining < 128:
                 return UNAVAILABLE
+            requested = (None, None)
+            executed = (None, None)
             try:
                 args = json.loads(function.get("arguments", ""))
                 agent_tools.validate(name, args)
-                if ctx.period and name in ("get_summary", "search_messages"):
-                    args.update(start=ctx.period.start, end=ctx.period.end)
-                if ctx.comparison and name != "get_context" and not any(
-                    (args.get("start"), args.get("end")) == (p.start, p.end) for p in ctx.comparison
-                ):
-                    raise ValueError("wrong comparison period")
+                requested = (args.get("start"), args.get("end"))
+                result = _check_period(ctx, name, args)
                 key = (name, json.dumps(args, sort_keys=True))
-                if key in seen:
-                    result = {"error": "duplicate call, use previous result or new criteria"}
-                else:
-                    seen.add(key)
-                    async with asyncio.timeout(3):
-                        result = await _invoke(ctx, name, args, periods)
+                if result is None:
+                    if key in seen:
+                        result = {"error": "duplicate call, use previous result or new criteria"}
+                    else:
+                        seen.add(key)
+                        executed = (args.get("start"), args.get("end"))
+                        async with asyncio.timeout(3):
+                            result = await _invoke(ctx, name, args, periods)
             except (ValueError, TypeError, OverflowError, RecursionError):
                 result = {"error": "invalid tool arguments, check dates, fields and limits"}
             except Exception as exc:
@@ -197,13 +276,18 @@ async def run(ctx, messages, complete, **options):
             remaining -= len(output.encode())
             sent = json.loads(output)
             failed |= "error" in sent
+            if name == "get_summary" and "total" in sent:
+                totals[executed] = sent["total"]
             if sent.get("messages") or sent.get("memory") or sent.get("total"):
                 evidence = True
                 if name == "get_summary":
                     recap_pending = False
-                missing.discard((args.get("start"), args.get("end")))
-            logger.info("agent tool=%s returned=%d elapsed_ms=%d",
+                    if ctx.period and ctx.period.partial:
+                        ctx.period = replace(ctx.period, start=executed[0], end=executed[1], partial=False)
+                missing.discard(executed)
+            logger.info("agent tool=%s requested=%s executed=%s returned=%d error=%s elapsed_ms=%d",
                         name if isinstance(name, str) and name in agent_tools.SCHEMAS else "invalid",
-                        sent.get("returned", sent.get("total", 0)), (time.monotonic()-tick)*1000)
+                        requested, executed, sent.get("returned", sent.get("total", 0)), "error" in sent,
+                        (time.monotonic()-tick)*1000)
             messages.append({"role": "tool", "tool_call_id": request["id"], "content": output})
     return UNAVAILABLE

@@ -11,7 +11,7 @@ from typing import Callable
 import aiosqlite
 
 from app import database
-from app.history_time import HK, has_time_expression, resolve_query_time
+from app.history_time import HK, QueryTime, has_time_expression, resolve_query_time
 from app.ai_model import chat_completion_text
 from app.main_helpers import _HISTORY_QUERY_RE
 
@@ -401,12 +401,13 @@ async def _load_source(chat_id: int, user_key: str, source_id: int) -> list[data
 async def recall_group_memory(
     chat_id: int, query: str, *, user_key: str | None = None, max_records: int = 6,
     shared_only: bool = False, historical: bool | None = None, today: dt.date | None = None,
+    requested_period: QueryTime | None = None,
 ) -> list[str]:
     """Search the full authorized set before ranking, with evidence for each hit."""
     if max_records <= 0:
         return []
     historical = user_key is None if historical is None else historical
-    period = resolve_query_time(query, today=today) if historical else None
+    period = (requested_period or resolve_query_time(query, today=today)) if historical else None
     if historical and not period and has_time_expression(query):
         return []
     topic = period.topic if period else _CHINESE_DATE_RE.sub(" ", _ISO_RE.sub(" ", query))
@@ -420,6 +421,9 @@ async def recall_group_memory(
         _VISIBLE_RECORD,
     ]
     params: list = [chat_id]
+    if historical and user_key is not None:
+        where.append("r.telegram_user_key = ?")
+        params.append(user_key)
     if shared_only:
         where.append("r.scope = 'group'")
     if historical:

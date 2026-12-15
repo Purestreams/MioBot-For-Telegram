@@ -60,8 +60,9 @@ from app.reply2message import (
     should_activate_reply,
 )
 from app.rag_embeddings import ensure_fastembed_ready
+from app import agent, agent_tools
 from app.history_digest import history_digest, is_overview, search_topic
-from app.history_time import has_time_expression
+from app.history_time import comparison_periods, has_time_expression
 from app.long_memory import forget_source, recall_group_memory, resolve_query_time, should_refresh_soon, wants_history
 from app.user_memory import (
     accept_user_memory_candidate,
@@ -2046,6 +2047,13 @@ async def _handle_group_ai_reply_pipeline(
             return
 
     historical_query = raw_user_text if wants_history(raw_user_text) else ""
+    # Only exempt unambiguous greetings from the historical evidence requirement.
+    if re.fullmatch(
+        r"(?:小小[宫宮]|@\w+bot)?[，,\s]*(?:你好[，,\s]*)?(?:今天|今日)(?:心情|过得|過得|你)?"
+        r"(?:怎么样|怎麼樣|如何|好吗|好嗎|开心吗|開心嗎)[呀啊呢嘛？?！!。\s]*",
+        historical_query, re.I,
+    ):
+        historical_query = ""
     if is_directly_addressed:
         logger.info("User %s directly triggered the bot via %s.", sender_display, trigger_type)
         activation_decision = direct_reply_activation_decision(
@@ -2084,31 +2092,9 @@ async def _handle_group_ai_reply_pipeline(
         sender_display=sender_display,
         decision=activation_decision,
     )
-    period = resolve_query_time(historical_query)
+    comparison = comparison_periods(historical_query)
+    period = None if comparison else resolve_query_time(historical_query)
     overview = period is not None and is_overview(period.topic)
-    history_notice = None
-    if period:
-        try:
-            digest = await history_digest(chat_id, period, exclude_id=message_db_id)
-            merged_additional_context.append(digest.context)
-            if overview and not digest.total:
-                history_notice = f"这个群在 {period.start} 到 {period.end} 没有保存的聊天记录，无法回顾这段时间。"
-        except Exception:
-            logger.exception("History coverage unavailable for chat %s", chat_id)
-            if overview:
-                history_notice = "暂时查不到这个群的历史记录，请稍后再试。"
-    elif has_time_expression(historical_query):
-        history_notice = "没能确定要查的日期，请用具体的年月日或起止日期。"
-    if not overview and not history_notice:
-        merged_additional_context.extend(
-            await _load_group_reply_memory_context(
-                chat_id=chat_id,
-                memory_subjects=memory_subjects,
-                decision=activation_decision,
-                query_text=memory_query,
-                historical_query=historical_query,
-            )
-        )
     merged_additional_context.extend(reply_activation_decision_context_lines(activation_decision))
 
     support_state = _support_state_for(chat_id, telegram_user_key)
@@ -2121,31 +2107,104 @@ async def _handle_group_ai_reply_pipeline(
             ]
         )
 
-    if overview or history_notice:
-        # Never substitute recent chat, current facts or undated matches for a period recap.
-        history_messages, rag_related_messages = [f"{sender_display}: {message_text}"], []
-    else:
-        rag_query = _build_rag_query_from_message(
-            activation_decision.rag_query_hint or message_text,
-            additional_context=merged_additional_context,
-            sender_display=sender_display,
-        ) if activation_decision.needs_rag or historical_query else ""
-        history_messages, rag_related_messages = await get_prompt_context_parts(
-            chat_id,
-            query=search_topic(period.topic) if period else rag_query,
-            cache_anchor_n=0 if period else PROMPT_CACHE_ANCHOR_MESSAGES,
-            **({"time_range": (period.start, period.end), "recent_n": 1} if period else {}),
+    history_notice = None
+    agent_ctx = None
+
+    async def legacy_reply():
+        nonlocal history_notice
+        extra = list(merged_additional_context)
+        if comparison:
+            return agent.UNAVAILABLE
+        if period:
+            try:
+                digest = await history_digest(chat_id, period, exclude_id=message_db_id)
+                extra.append(digest.context)
+                if overview and not digest.total:
+                    history_notice = f"这个群在 {period.start} 到 {period.end} 没有保存的聊天记录，无法回顾这段时间。"
+            except Exception:
+                logger.exception("History coverage unavailable for chat %s", chat_id)
+                if overview:
+                    history_notice = "暂时查不到这个群的历史记录，请稍后再试。"
+        elif has_time_expression(historical_query):
+            history_notice = "没能确定要查的日期，请用具体的年月日或起止日期。"
+        if not overview and not history_notice:
+            extra.extend(
+                await _load_group_reply_memory_context(
+                    chat_id=chat_id,
+                    memory_subjects=memory_subjects,
+                    decision=activation_decision,
+                    query_text=memory_query,
+                    historical_query=historical_query,
+                )
+            )
+        if overview or history_notice:
+            # Never substitute recent chat, current facts or undated matches for a period recap.
+            history_messages, rag_related_messages = [f"{sender_display}: {message_text}"], []
+        else:
+            rag_query = _build_rag_query_from_message(
+                activation_decision.rag_query_hint or message_text,
+                additional_context=extra,
+                sender_display=sender_display,
+            ) if activation_decision.needs_rag or historical_query else ""
+            history_messages, rag_related_messages = await get_prompt_context_parts(
+                chat_id,
+                query=search_topic(period.topic) if period else rag_query,
+                cache_anchor_n=0 if period else PROMPT_CACHE_ANCHOR_MESSAGES,
+                **({"time_range": (period.start, period.end), "recent_n": 1} if period else {}),
+            )
+
+        return history_notice or await generate_group_reply(
+            message_history=history_messages,
+            rag_related_messages=rag_related_messages,
+            additional_context=extra or None,
+            is_reply_to_bot=is_reply_to_bot,
+            is_mentioned=is_mentioned,
+            runtime_state=runtime_state,
+            return_result=True,
         )
 
-    generated_reply = history_notice or await generate_group_reply(
-        message_history=history_messages,
-        rag_related_messages=rag_related_messages,
-        additional_context=merged_additional_context or None,
-        is_reply_to_bot=is_reply_to_bot,
-        is_mentioned=is_mentioned,
-        runtime_state=runtime_state,
-        return_result=True,
-    )
+    if historical_query and not comparison and not period and has_time_expression(historical_query):
+        history_notice = generated_reply = "没能确定要查的日期，请用具体的年月日或起止日期。"
+    elif get_runtime_bool("AGENT_ENABLED", True):
+        agent_ctx = agent.AgentContext(
+            agent_tools.Scope(chat_id, message_db_id, getattr(update.message, "message_id", None)),
+            raw_user_text or message_text, bool(historical_query), comparison=comparison,
+            period=period, overview=overview,
+        )
+        extra = list(merged_additional_context)
+        if not historical_query:
+            extra.extend(await _load_group_reply_memory_context(
+                chat_id=chat_id, memory_subjects=memory_subjects,
+                decision=activation_decision, query_text=memory_query,
+            ))
+        if historical_query:
+            extra.extend(f"Search user_key for {s['key']}: {s['telegram_user_key']}" for s in memory_subjects)
+        if period:
+            extra.append(f"Calendar hint (verify against the question): {period.start} to {period.end}")
+        if overview or comparison:
+            history = [f"{sender_display}: {message_text}"]
+        else:
+            history, _ = await get_prompt_context_parts(
+                chat_id, query="", retrieved_k=0, cache_anchor_n=PROMPT_CACHE_ANCHOR_MESSAGES,
+            )
+            if not history or message_db_id is None or not history[-1].endswith(stored_message_text.strip()):
+                history.append(f"{sender_display}: {message_text}")
+        try:
+            async with asyncio.timeout(agent.BUDGET):
+                try:
+                    generated_reply = await generate_group_reply(
+                        message_history=history, additional_context=extra,
+                        is_reply_to_bot=is_reply_to_bot, is_mentioned=is_mentioned,
+                        runtime_state=runtime_state, return_result=True, agent_context=agent_ctx,
+                    )
+                except agent.AgentUnavailable:
+                    logger.warning("Agent unavailable before tool execution, using legacy retrieval")
+                    generated_reply = await legacy_reply()
+        except TimeoutError:
+            logger.warning("Agent time budget exhausted")
+            history_notice = generated_reply = agent.UNAVAILABLE
+    else:
+        generated_reply = await legacy_reply()
 
     if isinstance(generated_reply, GeneratedGroupReply):
         ai_reply = generated_reply.reply_content
@@ -2182,7 +2241,10 @@ async def _handle_group_ai_reply_pipeline(
 
     if ai_reply:
         try:
-            sticker_reply = None if overview or history_notice else await _choose_sticker_reply_candidate(
+            skip_sticker = overview or comparison or history_notice or (
+                agent_ctx and (agent_ctx.used or ai_reply in (agent.NO_EVIDENCE, agent.UNAVAILABLE))
+            )
+            sticker_reply = None if skip_sticker else await _choose_sticker_reply_candidate(
                 update=update,
                 context=context,
                 message_text=message_text,

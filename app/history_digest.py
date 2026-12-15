@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import re
 import sqlite3
+import time
 from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ from app.history_time import QueryTime, utc_bounds
 _OVERVIEW = re.compile(
     r"聊(?:了|过|過|的|些|了些|過啲|过些)?(?:什么|什麼|啥|哪些|咩)|"
     r"讨论(?:了|过|的)?(?:什么|啥|哪些)|討論(?:了|過|的)?(?:什麼|哪些)|"
-    r"发生了什么|發生了什麼|总结|總結|回顾|回顧|盘点|熱門話題|热门话题|主要话题|"
+    r"发生了什么|發生了什麼|总结|總結|回顾|回顧|盘点|(?:熱門話題|热门话题|主要话题)(?:是什么|是什麼|有哪些)?|"
     r"多少条消息|聊了多少|what did (?:we|the group) (?:talk|chat) about|recap", re.I,
 )
 _FILLER = re.compile(
@@ -126,11 +127,20 @@ def _render(by_day):
     return "\n".join(lines)
 
 
-def _digest(chat_id: int, period: QueryTime, exclude_id: int | None, overview: bool) -> Digest:
+def _digest(chat_id: int, period: QueryTime, exclude_id: int | None, overview: bool,
+            deadline: float | None = None, exclude_telegram: int | None = None) -> Digest:
     bounds = utc_bounds(period.start, period.end)
     days = (dt.date.fromisoformat(period.end) - dt.date.fromisoformat(period.start)).days + 1
     with closing(sqlite3.connect(database._db_file_path(), timeout=5)) as db:
+        if deadline is not None:
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            db.execute("PRAGMA busy_timeout=1000")
         db.execute("BEGIN")
+        if exclude_telegram is not None and exclude_id is None:
+            row = db.execute("SELECT id FROM messages WHERE chat_id=? AND telegram_message_id=?",
+                             (chat_id, exclude_telegram)).fetchone()
+            if row:
+                exclude_id = row[0]
         where = "chat_id=? AND timestamp>=? AND timestamp<? AND id IS NOT ?"
         args = (chat_id, *bounds, exclude_id)
         counts = dict(db.execute(f"""SELECT date(timestamp,'+8 hours'), count(*) FROM messages
@@ -147,6 +157,8 @@ def _digest(chat_id: int, period: QueryTime, exclude_id: int | None, overview: b
         updates = []
         version = db.execute("PRAGMA data_version").fetchone()[0]
         for day in counts:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError
             start, stop = utc_bounds(day, day)
             if day in cached:
                 selected = json.loads(cached[day])
@@ -177,5 +189,7 @@ def _digest(chat_id: int, period: QueryTime, exclude_id: int | None, overview: b
     return Digest(total, len(counts), days, header + "\nRepresentative excerpts, not a frequency ranking:\n" + summary)
 
 
-async def history_digest(chat_id: int, period: QueryTime, *, exclude_id: int | None = None) -> Digest:
-    return await asyncio.to_thread(_digest, chat_id, period, exclude_id, is_overview(period.topic))
+async def history_digest(chat_id: int, period: QueryTime, *, exclude_id: int | None = None, overview: bool | None = None,
+                         deadline: float | None = None, exclude_telegram: int | None = None) -> Digest:
+    return await asyncio.to_thread(_digest, chat_id, period, exclude_id, is_overview(period.topic) if overview is None else overview,
+                                   deadline, exclude_telegram)

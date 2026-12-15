@@ -1377,13 +1377,18 @@ async def keyword_search_messages(
 
 
 def _merge_retrieved_messages(*groups: list[MessageRow], top_k: int) -> list[MessageRow]:
-    rows: dict[int, MessageRow] = {}
-    scores: dict[int, float] = {}
+    return merge_ranked(*groups, key=lambda row: row.id, limit=top_k)
+
+
+def merge_ranked(*groups, key, limit):
+    rows = {}
+    scores = {}
     for group in groups:
         for rank, row in enumerate(group, start=1):
-            rows[row.id] = row
-            scores[row.id] = scores.get(row.id, 0.0) + 1.0 / (10 + rank)
-    return [rows[key] for key in sorted(scores, key=lambda key: (-scores[key], -key))[:top_k]]
+            mid = key(row)
+            rows[mid] = row
+            scores[mid] = scores.get(mid, 0.0) + 1.0 / (10 + rank)
+    return [rows[mid] for mid in sorted(scores, key=lambda mid: (-scores[mid], -mid))[:limit]]
 
 
 async def get_rag_context(

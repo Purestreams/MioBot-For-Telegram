@@ -85,6 +85,7 @@ class _FakeUpdate:
 
 
 def test_group_reply_pipeline_calls_rag_and_replies(monkeypatch):
+    monkeypatch.setenv("AGENT_ENABLED", "0")  # legacy fallback contract
     update = _FakeUpdate()
 
     calls = {"add": 0, "context": [], "probe": 0, "generate": 0}
@@ -812,6 +813,7 @@ def test_group_reply_pipeline_stop_phrase_replies_and_ignores_keep_secret(monkey
 
 
 def test_group_reply_pipeline_direct_history_query_enables_rag(monkeypatch):
+    monkeypatch.setenv("AGENT_ENABLED", "0")  # legacy fallback contract
     update = _FakeUpdate()
     update.message = _FakeMessage(text="小小宫刚才说的链接是哪个", message_id=804)
     update.message.from_user = _FakeUser(name="UserA", is_bot=False, username="user_a", user_id=10101)
@@ -962,6 +964,7 @@ def test_sent_reply_updates_support_state_even_if_history_write_fails(monkeypatc
 
 @pytest.mark.parametrize("present", [False, True])
 def test_archive_recap_uses_only_requested_group_period(tmp_path, monkeypatch, present):
+    monkeypatch.setenv("AGENT_ENABLED", "0")  # legacy fallback contract
     import sqlite3
     from contextlib import closing
     from app import database

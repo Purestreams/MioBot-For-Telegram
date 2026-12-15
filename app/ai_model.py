@@ -77,6 +77,13 @@ class ChatCompletionResult:
   raw: Dict[str, Any]
   provider: LLMProvider
 
+  @property
+  def tool_calls(self) -> list[dict[str, Any]]:
+    choices = self.raw.get("choices") or []
+    if not choices:
+      return []
+    return choices[0]["message"].get("tool_calls") or []
+
 
 _settings: Optional[LLMSettings] = None
 
@@ -385,7 +392,7 @@ async def _chat_completion_openai_compatible(
   try:
     content = data["choices"][0]["message"].get("content", "")
   except (KeyError, IndexError, TypeError):
-    logger.warning("%s response missing content: %s", provider.value.upper(), json.dumps(data))
+    logger.warning("%s response missing content", provider.value.upper())
 
   return ChatCompletionResult(content=content or "", raw=data, provider=provider)
 

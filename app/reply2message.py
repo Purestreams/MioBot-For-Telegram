@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from app import agent
 from app.ai_model import LLMProvider, chat_completion, get_settings
 
 
@@ -835,40 +836,41 @@ async def generate_group_reply(
     return_result: bool = False,
     temperature: Optional[float] = None,
     raise_errors: bool = False,
+    agent_context: Optional[agent.AgentContext] = None,
 ) -> Optional[str] | Optional[GeneratedGroupReply]:
     direct_address_state = _build_direct_address_state(
         is_reply_to_bot=is_reply_to_bot,
         is_mentioned=is_mentioned,
     )
     try:
-        completion = await chat_completion(
-            messages=[
-                {
-                    "role": "system",
-                    "content": _build_context_protocol_system_prompt(),
-                },
-                {
-                    "role": "system",
-                    "content": _build_generation_system_prompt(
-                        information_lines=_load_information_lines(),
-                        model=model,
-                    ),
-                },
-                *_build_cacheable_context_messages(
-                    message_history,
-                    rag_related_messages=rag_related_messages,
-                    additional_context=additional_context,
-                    runtime_state=runtime_state,
-                    direct_address_state=direct_address_state,
+        messages = [
+            {
+                "role": "system",
+                "content": _build_context_protocol_system_prompt(),
+            },
+            {
+                "role": "system",
+                "content": _build_generation_system_prompt(
+                    information_lines=_load_information_lines(),
+                    model=model,
                 ),
-            ],
-            response_format={"type": "json_object"},
-            model=model,
-            temperature=temperature,
-            extra_body=_disabled_thinking_extra_body(),
-        )
-
-        raw_completion = completion.content or ""
+            },
+            *_build_cacheable_context_messages(
+                message_history,
+                rag_related_messages=rag_related_messages,
+                additional_context=additional_context,
+                runtime_state=runtime_state,
+                direct_address_state=direct_address_state,
+            ),
+        ]
+        options = dict(model=model, temperature=temperature, extra_body=_disabled_thinking_extra_body())
+        if agent_context is not None:
+            raw_completion = await agent.run(agent_context, messages, chat_completion, **options)
+        else:
+            completion = await chat_completion(
+                messages=messages, response_format={"type": "json_object"}, **options,
+            )
+            raw_completion = completion.content or ""
         generated = _parse_generated_group_reply(raw_completion)
         if generated is None:
             # Keep compatibility with providers that ignore JSON response_format.
@@ -923,8 +925,10 @@ async def generate_group_reply(
             len(generated.reply_content),
         )
         return generated if return_result else generated.reply_content
+    except agent.AgentUnavailable:
+        raise
     except Exception as exc:
-        logger.exception("An error occurred in generate_group_reply: %s", exc)
+        logger.warning("Group reply failed: %s", type(exc).__name__)
         if raise_errors:
             raise
         return None

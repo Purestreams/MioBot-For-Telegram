@@ -15,9 +15,9 @@ _DATE = re.compile(
 _RELATIVE = re.compile(
     r"(?:(?:\d{4}年|今年|去年|前年)\s*)?第?[1-4一二三四]季度|"
     r"(?:去年|今年|前年|\d{4}年)(?:年?[初底末]|上半年|下半年)?|"
-    r"上上?(?:個|个)?月|前(?:個|个)?月|(?:最近|过去|過去)(?:半年|一年|\d+天)|"
+    r"上上?(?:個|个)?月|前(?:個|个)?月|(?:最近|过去|過去)(?:一[個个]?月|半年|一年|\d+天)|"
     r"(?:\d+|[一二两兩三四五六七八九十]+)(?:個|个)?月前|"
-    r"上(?:周|週|星期)[一二三四五六日天]?|昨天|昨日|前天|今日|今天|"
+    r"[上本这這](?:周|週|星期)[一二三四五六日天]?|昨天|昨日|前天|今日|今天|"
     r"\b(?:last month|last week|last year|yesterday|today|\d+ months? ago)\b", re.I,
 )
 _EVENTS = re.compile(r"发生|發生|变化|變化|改动|改動|改过|改過|改了|改咗|做过|做過|\b(?:happened|change|changed|changes|events)\b", re.I)
@@ -31,6 +31,10 @@ class QueryTime:
     end: str
     topic: str
     events_only: bool = False
+
+
+def asks_about_events(query: str) -> bool:
+    return bool(_EVENTS.search(query))
 
 
 def has_time_expression(query: str) -> bool:
@@ -86,7 +90,7 @@ def _relative(token, today):
     if token.startswith(("最近", "过去", "過去")):
         if token.endswith("天"):
             return today - dt.timedelta(days=int(token[2:-1]) - 1), today
-        y, m = divmod(today.year * 12 + today.month - 1 - (6 if "半" in token else 12), 12)
+        y, m = divmod(today.year * 12 + today.month - 1 - (1 if "月" in token else 6 if "半" in token else 12), 12)
         return dt.date(y, m+1, min(today.day, monthrange(y, m+1)[1])), today
     if "月" in token or "month" in token:
         number = re.search(r"\d+|[一二两兩三四五六七八九十]+", token)
@@ -101,11 +105,12 @@ def _relative(token, today):
         first, last = (1, 6) if "上半年" in token else (7, 12) if "下半年" in token else (1, 12)
         return _month(year, first)[0], _month(year, last)[1]
     if "week" in token or any(w in token for w in ("周", "週", "星期")):
-        monday = today - dt.timedelta(days=today.weekday() + 7)
+        current = token.startswith(("这", "這", "本"))
+        monday = today - dt.timedelta(days=today.weekday() + (0 if current else 7))
         if token[-1] in "一二三四五六日天":
             day = monday + dt.timedelta(days="一二三四五六日".index(token[-1].replace("天", "日")))
             return day, day
-        return monday, monday + dt.timedelta(days=6)
+        return monday, today if current else monday + dt.timedelta(days=6)
     day = today - dt.timedelta(days=2 if token == "前天" else 0 if token in ("今天", "今日", "today") else 1)
     return day, day
 
@@ -123,6 +128,27 @@ def _endpoint(match, query, today, inherited=None):
     return start, end, stop
 
 
+def comparison_periods(query: str, *, today: dt.date | None = None) -> tuple[QueryTime, ...]:
+    """Month comparisons use the same elapsed days when one month is in progress."""
+    if not re.search(r"对比|比較|比较|区别|區別|差别|不同|差異|差异|相比|compare|versus", query, re.I):
+        return ()
+    today = today or dt.datetime.now(HK).date()
+    matches = list(_DATE.finditer(query))
+    if len(matches) != 2 or any(m["day"] or m["iso"] for m in matches):
+        return ()
+    try:
+        first = _calendar(matches[0], today)
+        inherited = first[0] if matches[0]["year"] else None
+        bounds = [first, _calendar(matches[1], today, inherited)]
+        if any(a.year < 2 or a.year > 9998 for a, _ in bounds):
+            return ()
+        partial = any(a <= today < b for a, b in bounds)
+        return tuple(QueryTime(a.isoformat(), (a.replace(day=min(b.day, today.day))
+                               if partial else b).isoformat(), "") for a, b in bounds)
+    except (KeyError, ValueError, OverflowError):
+        return ()
+
+
 def resolve_query_time(query: str, *, today: dt.date | None = None) -> QueryTime | None:
     today = today or dt.datetime.now(HK).date()
     try:
@@ -133,7 +159,14 @@ def resolve_query_time(query: str, *, today: dt.date | None = None) -> QueryTime
             return None
         start, end, stop = _endpoint(match, query, today)
         if sep := _RANGE.match(query, stop):
-            if second := _DATE.match(query, sep.end()) or _RELATIVE.match(query, sep.end()):
+            if now := re.compile(r"现在|現在|如今|至今|今(?!年|天)").match(query, sep.end()):
+                end, stop = today, now.end()
+            elif weekday := re.compile(r"(?:周|週|星期)([一二三四五六日天])").match(query, sep.end()):
+                if not re.fullmatch(r"[上本这這](?:周|週|星期)[一二三四五六日天]", match[0]):
+                    return None
+                offset = "一二三四五六日".index(weekday[1].replace("天", "日"))
+                end, stop = start + dt.timedelta(days=offset - start.weekday()), weekday.end()
+            elif second := _DATE.match(query, sep.end()) or _RELATIVE.match(query, sep.end()):
                 _, end, stop = _endpoint(second, query, today, start)
             elif second := _DAY.match(query, sep.end()):
                 end = start.replace(day=_number(second[1]))
@@ -143,6 +176,6 @@ def resolve_query_time(query: str, *, today: dt.date | None = None) -> QueryTime
         if end < start or start.year < 2 or end.year > 9998:
             return None
         topic = (query[:match.start()] + " " + query[stop:]).strip()
-        return QueryTime(start.isoformat(), end.isoformat(), topic, bool(_EVENTS.search(query)))
+        return QueryTime(start.isoformat(), end.isoformat(), topic, asks_about_events(query))
     except (KeyError, ValueError, OverflowError):
         return None

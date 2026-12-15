@@ -61,9 +61,34 @@ def should_refresh_soon(text: str) -> bool:
     return bool(_URGENT_RE.search(text or ""))
 
 
+_SELF_PROFILE = re.compile(
+    r"\b(?:how much do you (?:know|remember) about me|tell me (?:what you know about me|about myself)|"
+    r"what (?:do|can|did) you (?:know|remember|recall|think|say|tell me) about me|"
+    r"what(?:'s| is) (?:your (?:impression|opinion) of me|my (?:chat |user )?profile)|"
+    r"what (?:kind|sort) of (?:person|user) am i|(?:profile|describe|analy[sz]e|summari[sz]e) me\b|"
+    r"(?:deep|full) dive into my profile|(?:based on|from|using|analy[sz]e|summari[sz]e) "
+    r"(?:all (?:of )?)?my (?:past |previous |chat |group )?(?:messages|posts|chat history)|"
+    r"(?:show|give|build|analy[sz]e|summari[sz]e) (?:me )?my (?:personal |chat )?profile)\b|"
+    r"你(?:对我|對我)(?:了解|知道|记得|記得|有什[么麼]印象)|你(?:知道|记得|記得)我(?:的哪些|的什么|的什麼|哪|什么|什麼)|"
+    r"我(?:是个|是個|是一个|是一個|是)什[么麼][样樣]的人|我的(?:个人|個人|用户|用戶)?画像|"
+    r"(?:总结|分析|评价|評價|描述|總結)(?:一下|下)?我(?:这个人|這個人|的(?:发言|發言|聊天|群聊|消息)|[？?。！!，,\s]|$)|"
+    r"(?:根据|根據|基于|基於).{0,10}我.{0,12}(?:发言|發言|聊天|消息).{0,15}(?:分析|评价|評價|画像|总结|總結)",
+    re.I,
+)
+
+
+def asks_self_profile(query: str) -> bool:
+    """Only the incoming question can opt the sender into a self recap."""
+    own_words = re.sub(r'(?m)^>.*$|「[^」]*」|“[^”]*”|"[^"]*"|\x60[^\x60]*\x60', " ", query)
+    if re.match(r"(?i)^\s*(?:(?:@\w+|小小[宫宮])[,， ]*)?(?:translate\b|翻译|翻譯)", own_words):
+        return False
+    return bool(_SELF_PROFILE.search(" ".join(own_words.split())))
+
+
 def wants_history(query: str) -> bool:
     return bool(
-        _HISTORY_QUERY_RE.search(query)
+        asks_self_profile(query)
+        or _HISTORY_QUERY_RE.search(query)
         or re.search(r"以前|當時|当时|那時|那时|個月前|个月前|上個月|上个月", query)
         or has_time_expression(query)
     )

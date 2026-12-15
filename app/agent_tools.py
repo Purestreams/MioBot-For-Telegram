@@ -56,6 +56,7 @@ class Scope:
     summary_bytes: int = field(default=48 * 1024, compare=False)
     count_only: bool = field(default=False, compare=False)
     receipts: list | None = field(default=None, compare=False, repr=False)
+    author_key: str | None = field(default=None, repr=False)
 
 
 def validate(name, args):
@@ -223,6 +224,8 @@ def _read(scope, name, args, embedding, deadline):
 
 async def execute(scope, name, args):
     validate(name, args)
+    if scope.author_key is not None and name != "get_summary":
+        raise ValueError("Self recaps only support author-scoped history")
     coverage = {key: args[key] for key in DATES if key in args}
     if scope.evening:
         coverage["hours_hk"] = "18:00–24:00"

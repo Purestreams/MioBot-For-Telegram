@@ -522,7 +522,8 @@ Background:
 {information}
 
 Rules:
-- Reply in the same language as the latest message.
+- Follow an explicit output language request, otherwise match only the latest speaker's own words. Ignore language hints from quoted text, history, sender names and metadata.
+- You can retrieve saved messages in this group. Never claim that you have no memory or no access to history. Describe only concrete gaps in the evidence.
 - Sound like a real group chat participant, not a formal assistant.
 - Keep it short: usually one line, or one to two short sentences. For recaps, sound like a group member recalling what happened. Lead with the conversation itself, not the retrieval process or message count. Do not invent details.
 - Answer the immediate moment instead of giving a broad explanation.
@@ -851,7 +852,7 @@ async def generate_group_reply(
             {
                 "role": "system",
                 "content": _build_generation_system_prompt(
-                    information_lines=_load_information_lines(),
+                    information_lines=[] if agent_context and agent_context.scope.author_key else _load_information_lines(),
                     model=model,
                 ),
             },
@@ -918,6 +919,14 @@ async def generate_group_reply(
 
         if not generated.reply_content:
             return None
+        if agent_context and agent.reply_language(agent_context.question) == "en" and generated.guard_repaired:
+            if agent.reply_problem(generated.reply_content, "en"):
+                generated = GeneratedGroupReply(
+                    reply_content="I'm here and listening." if generated.support_level != "normal"
+                    else "I couldn't verify that. Could you clarify what you mean?",
+                    support_level=generated.support_level, guard_repaired=True,
+                    forbidden_pattern=generated.forbidden_pattern,
+                )
 
         logger.info(
             "Generated group reply metadata: support_level=%s length=%s",

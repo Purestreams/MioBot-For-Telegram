@@ -63,7 +63,7 @@ from app.rag_embeddings import ensure_fastembed_ready
 from app import agent, agent_tools
 from app.history_digest import history_digest, is_overview, search_topic
 from app.history_time import comparison_periods, has_time_expression
-from app.long_memory import forget_source, recall_group_memory, resolve_query_time, should_refresh_soon, wants_history
+from app.long_memory import asks_self_profile, forget_source, recall_group_memory, resolve_query_time, should_refresh_soon, wants_history
 from app.user_memory import (
     accept_user_memory_candidate,
     audit_user_memory_texts,
@@ -2065,7 +2065,10 @@ async def _run_group_ai_reply_pipeline(update, message_text, *, additional_conte
             )
             return
 
+    profile = asks_self_profile(raw_user_text)
     historical_query = raw_user_text if wants_history(raw_user_text) else ""
+    language = agent.reply_language(raw_user_text)
+    unavailable = agent.UNAVAILABLE_EN if language == "en" else agent.UNAVAILABLE
     # Only exempt unambiguous greetings from the historical evidence requirement.
     if re.fullmatch(
         r"(?:小小[宫宮]|@\w+bot)?[，,\s]*(?:你好[，,\s]*)?(?:今天|今日)(?:心情|过得|過得|你)?"
@@ -2114,7 +2117,13 @@ async def _run_group_ai_reply_pipeline(update, message_text, *, additional_conte
     comparison = comparison_periods(historical_query)
     period = None if comparison else resolve_query_time(historical_query)
     overview = period is not None and is_overview(period.topic)
-    merged_additional_context.extend(reply_activation_decision_context_lines(activation_decision))
+    # A probe may have inferred the language of the quoted message or the group.
+    merged_additional_context.extend(
+        line for line in reply_activation_decision_context_lines(activation_decision)
+        if not line.startswith("language_hint:") or not language
+    )
+    if language:
+        merged_additional_context.append(f"language_hint: {language}")
 
     support_state = _support_state_for(chat_id, telegram_user_key)
     if support_state:
@@ -2184,12 +2193,17 @@ async def _run_group_ai_reply_pipeline(update, message_text, *, additional_conte
             return_result=True,
         )
 
-    if historical_query and not comparison and not period and has_time_expression(historical_query):
-        history_notice = generated_reply = "没能确定要查的日期，请用具体的年月日或起止日期。"
+    if profile and (not telegram_user_key or getattr(update.message, "sender_chat", None)
+                    or not get_runtime_bool("AGENT_ENABLED", True)):
+        history_notice = generated_reply = unavailable
+    elif historical_query and not comparison and not period and has_time_expression(historical_query):
+        history_notice = generated_reply = ("Please specify a valid date or date range." if language == "en"
+                                            else "没能确定要查的日期，请用具体的年月日或起止日期。")
     elif get_runtime_bool("AGENT_ENABLED", True):
         agent_ctx = agent.AgentContext(
             agent_tools.Scope(chat_id, message_db_id, getattr(update.message, "message_id", None),
-                              evening=bool(period and period.evening)),
+                              evening=bool(period and period.evening),
+                              author_key=telegram_user_key if profile else None),
             raw_user_text or message_text, bool(historical_query), comparison=comparison,
             period=period, overview=overview, release=release,
         )
@@ -2203,7 +2217,9 @@ async def _run_group_ai_reply_pipeline(update, message_text, *, additional_conte
             extra.extend(f"Search user_key for {s['key']}: {s['telegram_user_key']}" for s in memory_subjects)
         if period and not period.partial:
             extra.append(f"Calendar bounds (Hong Kong): {period.start} to {period.end}")
-        if overview or comparison:
+        if profile:
+            extra = []
+        if overview or comparison or profile:
             history = [f"{sender_display}: {message_text}"]
         else:
             history, _ = await get_prompt_context_parts(
@@ -2222,10 +2238,10 @@ async def _run_group_ai_reply_pipeline(update, message_text, *, additional_conte
                     )
                 except agent.AgentUnavailable:
                     logger.warning("Agent unavailable before tool execution, using legacy retrieval")
-                    generated_reply = await legacy_reply()
+                    generated_reply = unavailable if profile else await legacy_reply()
         except TimeoutError:
             logger.warning("Agent time budget exhausted")
-            history_notice = generated_reply = agent.UNAVAILABLE
+            history_notice = generated_reply = unavailable
     else:
         generated_reply = await legacy_reply()
 
@@ -2264,8 +2280,8 @@ async def _run_group_ai_reply_pipeline(update, message_text, *, additional_conte
 
     if ai_reply:
         try:
-            skip_sticker = overview or comparison or history_notice or (
-                agent_ctx and (agent_ctx.used or ai_reply in (agent.NO_EVIDENCE, agent.UNAVAILABLE))
+            skip_sticker = profile or overview or comparison or history_notice or (
+                agent_ctx and (agent_ctx.used or ai_reply in (agent.NO_EVIDENCE, agent.UNAVAILABLE, agent.NO_EVIDENCE_EN, agent.UNAVAILABLE_EN))
             )
             sticker_reply = None if skip_sticker else await _choose_sticker_reply_candidate(
                 update=update,

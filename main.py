@@ -1949,6 +1949,25 @@ async def _handle_group_ai_reply_pipeline(
     additional_context: Optional[list[str]] = None,
     context: Optional[ContextTypes.DEFAULT_TYPE] = None,
 ) -> None:
+    """Let historical reads continue without holding up Telegram's update loop."""
+    if getattr(context, "application", None) is None:
+        return await _run_group_ai_reply_pipeline(update, message_text, additional_context=additional_context,
+                                                  context=context, release=None)
+    release = asyncio.Event()
+
+    async def deliver():
+        try:
+            await _run_group_ai_reply_pipeline(update, message_text, additional_context=additional_context,
+                                               context=context, release=release)
+        finally:
+            release.set()
+
+    # Preserve normal update ordering until the model actually requests a long read.
+    _schedule_background_task(context, deliver())
+    await release.wait()
+
+
+async def _run_group_ai_reply_pipeline(update, message_text, *, additional_context, context, release):
     """Shared group-reply flow for text-like content."""
     if not update.message:
         return
@@ -2172,7 +2191,7 @@ async def _handle_group_ai_reply_pipeline(
             agent_tools.Scope(chat_id, message_db_id, getattr(update.message, "message_id", None),
                               evening=bool(period and period.evening)),
             raw_user_text or message_text, bool(historical_query), comparison=comparison,
-            period=period, overview=overview,
+            period=period, overview=overview, release=release,
         )
         extra = list(merged_additional_context)
         if not historical_query:
@@ -2193,7 +2212,8 @@ async def _handle_group_ai_reply_pipeline(
             if not history or message_db_id is None or not history[-1].endswith(stored_message_text.strip()):
                 history.append(f"{sender_display}: {message_text}")
         try:
-            async with asyncio.timeout(agent.BUDGET):
+            async with asyncio.timeout(agent.BUDGET) as timer:
+                agent_ctx.timeout = timer
                 try:
                     generated_reply = await generate_group_reply(
                         message_history=history, additional_context=extra,

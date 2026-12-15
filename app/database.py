@@ -29,7 +29,7 @@ from app.runtime_config import get_runtime_bool, get_runtime_int, get_runtime_va
 DB_FILE = get_runtime_value("DB_FILE")
 logger = logging.getLogger(__name__)
 BOT_HISTORY_USERNAME = "mioo_bot"
-DB_SCHEMA_VERSION = 9
+DB_SCHEMA_VERSION = 10
 DB_SCHEMA_VERSION_KEY = "schema_version"
 _EMBEDDING_VALUE_BYTES = np.dtype(np.float32).itemsize
 _INVALID_EMBEDDING_SHAPE_SQL = "(e.dim IS NOT ? OR typeof(e.embedding) != 'blob' OR length(e.embedding) != ?)"
@@ -579,6 +579,12 @@ def _init_history_daily(db: sqlite3.Connection) -> None:
         chat_id INTEGER NOT NULL, day TEXT NOT NULL, sources TEXT NOT NULL,
         PRIMARY KEY(chat_id, day)
     ) WITHOUT ROWID""")
+    db.execute("""CREATE TABLE IF NOT EXISTS history_summary_cache (
+        chat_id INTEGER NOT NULL, week_start TEXT NOT NULL, content_hash TEXT NOT NULL,
+        model TEXT NOT NULL, prompt_version INTEGER NOT NULL, summary TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(chat_id, week_start)
+    ) WITHOUT ROWID""")
     for action, versions in (("INSERT", ("new",)), ("DELETE", ("old",)), ("UPDATE", ("old", "new"))):
         invalidate = " ".join(
             f"DELETE FROM history_daily WHERE chat_id={v}.chat_id AND day=date({v}.timestamp,'+8 hours');"
@@ -586,6 +592,14 @@ def _init_history_daily(db: sqlite3.Connection) -> None:
         )
         db.execute(f"""CREATE TRIGGER IF NOT EXISTS history_daily_{action.lower()} AFTER {action}
                        ON messages BEGIN {invalidate} END""")
+        # Separate trigger names also install on v9 databases with daily triggers.
+        clear_weeks = " ".join(
+            f"DELETE FROM history_summary_cache WHERE chat_id={v}.chat_id AND "
+            f"week_start=date({v}.timestamp,'+8 hours','weekday 0','-6 days');"
+            for v in versions
+        )
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS history_week_{action.lower()} AFTER {action}
+                       ON messages BEGIN {clear_weeks} END""")
 
 
 def _init_message_search(db: sqlite3.Connection) -> None:

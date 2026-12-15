@@ -40,8 +40,14 @@ def search_topic(topic: str) -> str:
     return _FILLER.sub("", _OVERVIEW.sub("", topic))
 
 
+def is_count_only(topic: str) -> bool:
+    if not re.search(r"消息|群聊|群里|群裡|聊了多少条", topic):
+        return False
+    return bool(re.fullmatch(r"(?:一共|总共)?(?:有|发|聊)?多少条|数量|条数", _FILLER.sub("", topic)))
+
+
 def is_overview(topic: str) -> bool:
-    return bool(_OVERVIEW.search(topic)) and not search_topic(topic)
+    return is_count_only(topic) or (bool(_OVERVIEW.search(topic)) and not search_topic(topic))
 
 
 @dataclass(frozen=True)

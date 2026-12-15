@@ -1,7 +1,7 @@
 """Read-only, chat-bound history tools. The model never supplies SQL or a chat ID."""
 import asyncio
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import heapq
 import logging
@@ -12,8 +12,8 @@ import time
 import numpy as np
 
 from app import database as db
-from app.history_digest import history_digest
-from app.history_time import HK, QueryTime, utc_bounds
+from app.history_summary import recap
+from app.history_time import HK, utc_bounds
 
 logger = logging.getLogger(__name__)
 TEXT = {"type": "string", "minLength": 1, "maxLength": 240}
@@ -41,7 +41,7 @@ TOOLS = [
           "Telegram message_id or internal db_id. Label any out-of-period context.", {
               "message_id": NUMBER, "db_id": NUMBER, "before": NUMBER, "after": NUMBER,
           }),
-    _tool("get_summary", "Recap a period with dated excerpts and coverage. Inclusive Hong Kong dates.",
+    _tool("get_summary", "Read the entire dated conversation or its full-period summary. Inclusive Hong Kong dates.",
           DATES, DATES),
 ]
 SCHEMAS = {t["function"]["name"]: t["function"]["parameters"] for t in TOOLS}
@@ -53,6 +53,9 @@ class Scope:
     exclude_id: int | None
     exclude_telegram: int | None = None
     evening: bool = False
+    summary_bytes: int = field(default=48 * 1024, compare=False)
+    count_only: bool = field(default=False, compare=False)
+    receipts: list | None = field(default=None, compare=False, repr=False)
 
 
 def validate(name, args):
@@ -224,10 +227,7 @@ async def execute(scope, name, args):
     if scope.evening:
         coverage["hours_hk"] = "18:00–24:00"
     if name == "get_summary":
-        period = QueryTime(args["start"], args["end"], "", evening=scope.evening)
-        digest = await history_digest(scope.chat_id, period, exclude_id=scope.exclude_id, overview=True,
-                                      deadline=time.monotonic() + 3, exclude_telegram=scope.exclude_telegram)
-        return {**coverage, **asdict(digest)}
+        return {**coverage, **await recap(scope, args["start"], args["end"])}
     embedding = None
     if query := args.get("query"):
         try:

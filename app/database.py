@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
 
+from app.history_time import utc_bounds
 from app.rag_embeddings import (
     EmbeddingMetadata,
     embed_text_with_metadata,
@@ -28,7 +29,7 @@ from app.runtime_config import get_runtime_bool, get_runtime_int, get_runtime_va
 DB_FILE = get_runtime_value("DB_FILE")
 logger = logging.getLogger(__name__)
 BOT_HISTORY_USERNAME = "mioo_bot"
-DB_SCHEMA_VERSION = 8
+DB_SCHEMA_VERSION = 9
 DB_SCHEMA_VERSION_KEY = "schema_version"
 _EMBEDDING_VALUE_BYTES = np.dtype(np.float32).itemsize
 _INVALID_EMBEDDING_SHAPE_SQL = "(e.dim IS NOT ? OR typeof(e.embedding) != 'blob' OR length(e.embedding) != ?)"
@@ -573,6 +574,20 @@ def _probe_message_search(db: sqlite3.Connection) -> None:
     ).fetchall()
 
 
+def _init_history_daily(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS history_daily (
+        chat_id INTEGER NOT NULL, day TEXT NOT NULL, sources TEXT NOT NULL,
+        PRIMARY KEY(chat_id, day)
+    ) WITHOUT ROWID""")
+    for action, versions in (("INSERT", ("new",)), ("DELETE", ("old",)), ("UPDATE", ("old", "new"))):
+        invalidate = " ".join(
+            f"DELETE FROM history_daily WHERE chat_id={v}.chat_id AND day=date({v}.timestamp,'+8 hours');"
+            for v in versions
+        )
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS history_daily_{action.lower()} AFTER {action}
+                       ON messages BEGIN {invalidate} END""")
+
+
 def _init_message_search(db: sqlite3.Connection) -> None:
     """Index existing messages once, then keep the index in sync via triggers."""
     already_indexed = _table_exists(db, "message_search")
@@ -617,6 +632,7 @@ def _init_message_search(db: sqlite3.Connection) -> None:
 
 
 def _init_group_memory_tables(db: sqlite3.Connection) -> None:
+    first_install = not _table_exists(db, "group_memory_progress")
     db.execute("""
         CREATE TABLE IF NOT EXISTS group_memory_progress (
             chat_id INTEGER NOT NULL,
@@ -684,13 +700,38 @@ def _init_group_memory_tables(db: sqlite3.Connection) -> None:
         UNIQUE (chat_id, telegram_user_key, source_id)
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_group_memory_jobs_due ON group_memory_jobs (available_at, lease_until, priority)")
+    # A pre-memory installation may already contain an imported archive.
+    # Index it locally, but do not silently replay years of private conversations
+    # through the personal-fact model on first boot. Existing v7+ cursors survive.
+    version = _get_db_schema_version(db)
+    if first_install and version < 7:
+        db.execute("""INSERT INTO group_memory_progress(
+            chat_id, telegram_user_key, last_message_id, shared_last_message_id)
+            SELECT chat_id, telegram_user_key, max(id), max(id) FROM messages
+            WHERE telegram_user_key IS NOT NULL AND telegram_user_key != '' AND username != ?
+            GROUP BY chat_id, telegram_user_key""", (BOT_HISTORY_USERNAME,))
+
+    elif version < 9:
+        # Earlier workers began at zero. Preserve their pending positive rows,
+        # but never expand a missing/zero cursor to include the imported archive.
+        db.execute("""INSERT INTO group_memory_progress(
+            chat_id, telegram_user_key, last_message_id, shared_last_message_id)
+            SELECT chat_id, telegram_user_key, max(id), max(id) FROM messages
+            WHERE id < 0 AND telegram_user_key IS NOT NULL AND telegram_user_key != '' AND username != ?
+            GROUP BY chat_id, telegram_user_key
+            ON CONFLICT(chat_id,telegram_user_key) DO UPDATE SET
+                last_message_id = CASE WHEN last_message_id=0 THEN excluded.last_message_id ELSE last_message_id END,
+                shared_last_message_id = CASE WHEN shared_last_message_id=0 THEN excluded.shared_last_message_id
+                                              ELSE shared_last_message_id END""", (BOT_HISTORY_USERNAME,))
+
     # Also discover legacy backlog after an upgrade or interrupted enqueue.
     # No owner is inferred for old rows that have no Telegram user key.
     db.execute("""INSERT OR IGNORE INTO group_memory_jobs(chat_id, telegram_user_key)
         SELECT DISTINCT m.chat_id, m.telegram_user_key FROM messages m
         LEFT JOIN group_memory_progress p ON p.chat_id = m.chat_id AND p.telegram_user_key = m.telegram_user_key
         WHERE m.telegram_user_key IS NOT NULL AND m.telegram_user_key != '' AND m.username != ?
-          AND m.id > MIN(COALESCE(p.last_message_id, 0), COALESCE(p.shared_last_message_id, 0))""",
+          AND (p.last_message_id IS NULL OR MIN(p.last_message_id, p.shared_last_message_id) = 0
+               OR m.id > MIN(p.last_message_id, p.shared_last_message_id))""",
         (BOT_HISTORY_USERNAME,),
     )
 
@@ -1016,6 +1057,7 @@ def init_db():
             )
         ''')
         db.execute("CREATE INDEX IF NOT EXISTS idx_llm_token_usage_time ON llm_token_usage (recorded_at)")
+        _init_history_daily(db)
         _init_message_search(db)
         _backfill_reply_metadata_from_content(db)
         _init_group_memory_tables(db)
@@ -1146,7 +1188,7 @@ async def get_recent_messages(chat_id: int, *, limit: Optional[int] = None) -> l
             '''
             SELECT id, chat_id, username, content, timestamp, reply_to_username FROM messages
             WHERE chat_id = ?
-            ORDER BY id DESC
+            ORDER BY timestamp DESC, id DESC
             LIMIT ?
             ''',
             (chat_id, effective_limit),
@@ -1168,7 +1210,7 @@ async def get_oldest_messages(chat_id: int, *, limit: int) -> list[MessageRow]:
             '''
             SELECT id, chat_id, username, content, timestamp, reply_to_username FROM messages
             WHERE chat_id = ?
-            ORDER BY id ASC
+            ORDER BY timestamp ASC, id ASC
             LIMIT ?
             ''',
             (chat_id, limit),
@@ -1223,9 +1265,9 @@ async def vector_search_messages(
     query_dim = int(query_metadata.dim)
     params: list[Any] = [chat_id, BOT_HISTORY_USERNAME, query_metadata.signature, query_dim, query_dim * _EMBEDDING_VALUE_BYTES]
     if time_range:
-        sql += " AND substr(m.timestamp, 1, 10) BETWEEN ? AND ?"
-        params.extend(time_range)
-    if candidate_limit > 0:
+        sql += " AND m.timestamp >= ? AND m.timestamp < ?"
+        params.extend(utc_bounds(*time_range))
+    if candidate_limit > 0 and not time_range:
         # Optional work cap for installations that explicitly set one.
         sql += " ORDER BY e.message_id DESC LIMIT ?"
         params.append(candidate_limit)
@@ -1295,8 +1337,8 @@ async def keyword_search_messages(
     limit = max(1, _rag_top_k() if top_k is None else top_k)
     fts_terms = [term for term in terms if len(term) >= 3]
     columns = "m.id, m.chat_id, m.username, m.content, m.timestamp, m.reply_to_username"
-    time_sql = " AND substr(m.timestamp, 1, 10) BETWEEN ? AND ?" if time_range else ""
-    time_params = time_range or ()
+    time_sql = " AND m.timestamp >= ? AND m.timestamp < ?" if time_range else ""
+    time_params = utc_bounds(*time_range) if time_range else ()
 
     async with _connect(db_file) as db:
         rows = []
@@ -1431,7 +1473,8 @@ async def get_prompt_context_parts(
 
     anchor_lines = [_format_message(m) for m in anchor]
     recent_lines = [_format_message(m) for m in recent]
-    retrieved_lines = [retrieved_by_id[key] for key in sorted(retrieved_by_id)]
+    retrieved_lines = [retrieved_by_id[row.id] for row in sorted(retrieved, key=lambda m: (m.timestamp, m.id))
+                       if row.id in retrieved_by_id]
     recent_budget = _recent_context_max_chars()
     if anchor_lines:
         anchor_lines = _trim_context_lines(anchor_lines, max_chars=max(1, recent_budget // 3), keep="first")
@@ -2079,7 +2122,7 @@ async def list_webadmin_chat_messages(
         FROM messages
         WHERE chat_id = ?
     '''
-    if before_id is not None and before_id > 0:
+    if before_id is not None:
         query += " AND id < ?"
         params.append(before_id)
     needle = (search or "").strip().lower()
@@ -2940,15 +2983,15 @@ async def reindex_message_embeddings(*, chat_id: Optional[int] = None) -> dict[s
 
     processed = 0
     batch_size = 64
-    last_id = 0
+    last_id = None
     # Page by id and close the read connection before embedding. A cursor held
     # open across model inference keeps a SQLite lock that concurrent message
     # writes then fail with "database is locked".
     while True:
         async with _connect(db_file) as db:
             cursor = await db.execute(
-                fetch_sql + " AND m.id > ? ORDER BY m.id ASC LIMIT ?",
-                tuple(params + [last_id, batch_size]),
+                fetch_sql + (" AND m.id > ?" if last_id is not None else "") + " ORDER BY m.id ASC LIMIT ?",
+                (*params, *((last_id,) if last_id is not None else ()), batch_size),
             )
             chunk = await cursor.fetchall()
         if not chunk:

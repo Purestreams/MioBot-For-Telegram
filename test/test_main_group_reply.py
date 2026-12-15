@@ -958,3 +958,37 @@ def test_sent_reply_updates_support_state_even_if_history_write_fails(monkeypatc
     else:
         assert state is not None
         assert state.followups_remaining == (1 if support_level == "explicit_current_danger" else 0)
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_archive_recap_uses_only_requested_group_period(tmp_path, monkeypatch, present):
+    import sqlite3
+    from contextlib import closing
+    from app import database
+
+    path = str(tmp_path / "archive.db")
+    monkeypatch.setenv("DB_FILE", path)
+    database.init_db()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO messages(id,chat_id,username,content,timestamp) VALUES (-1,?,'u','old project','2025-12-10 11:00:00')",
+                   (1 if present else 2,))
+    update = _FakeUpdate()
+    update.message.text = "小小宫帮我看看2025年12月群里在聊什么"
+    async def add(**kwargs):
+        return 22
+    async def generate(**kwargs):
+        assert present
+        assert len(kwargs["message_history"]) == 1
+        assert "old project" in "\n".join(kwargs["additional_context"])
+        assert not kwargs["rag_related_messages"]
+        return "recap"
+    async def forbidden(*args, **kwargs):
+        pytest.fail("recap must not draw on unrelated current context")
+    monkeypatch.setattr(main, "add_message", add)
+    monkeypatch.setattr(main, "_schedule_personal_memory_refresh", lambda *a, **k: None)
+    monkeypatch.setattr(main, "_load_group_reply_memory_context", forbidden)
+    monkeypatch.setattr(main, "get_prompt_context_parts", forbidden)
+    monkeypatch.setattr(main, "generate_group_reply", generate)
+    asyncio.run(main._handle_group_ai_reply_pipeline(update, update.message.text))
+    assert len(update.message.replies) == 1
+    assert ("recap" if present else "没有保存") in update.message.replies[0]

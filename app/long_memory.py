@@ -5,13 +5,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
-from calendar import monthrange
 from dataclasses import dataclass, replace
 from typing import Callable
 
 import aiosqlite
 
 from app import database
+from app.history_time import HK, has_time_expression, resolve_query_time
 from app.ai_model import chat_completion_text
 from app.main_helpers import _HISTORY_QUERY_RE
 
@@ -43,79 +43,12 @@ _URGENT_RE = re.compile(
     r"记住|記住|更正|改成|改咗|迁到|遷到|搬到|(?:现在|現在|而家).{0,12}(?:改|用)|"
     r"\b(?:remember that|correction|moved to|switched to|now use)\b", re.I,
 )
-_RELATIVE_RE = re.compile(
-    r"上(?:個|个)?月|前(?:個|个)?月|(?:\d+|[一二两兩三四五六七八九十]+)(?:個|个)?月前|"
-    r"上(?:周|週|星期)|去年|昨天|昨日|前天|今日|今天|"
-    r"\b(?:last month|last week|last year|yesterday|today|\d+ months? ago)\b", re.I,
-)
-_EVENT_QUERY_RE = re.compile(r"发生|發生|变化|變化|改动|改動|改过|改過|改了|改咗|做过|做過|\b(?:happened|change|changed|changes|events)\b", re.I)
 _VISIBLE_RECORD = """NOT (r.scope = 'personal' AND EXISTS (
     SELECT 1 FROM group_memory_records projected WHERE projected.chat_id = r.chat_id
       AND projected.telegram_user_key = r.telegram_user_key AND projected.scope = 'group'
       AND projected.kind = r.kind AND projected.record_key = r.record_key
       AND projected.source_message_id = r.source_message_id
       AND instr(m.content, projected.source_quote) > 0))"""
-
-
-@dataclass(frozen=True)
-class QueryTime:
-    start: str
-    end: str
-    topic: str
-    events_only: bool = False
-
-
-def _month_offset(day: dt.date, months: int) -> tuple[dt.date, dt.date]:
-    year, zero_month = divmod(day.year * 12 + day.month - 1 + months, 12)
-    month = zero_month + 1
-    return dt.date(year, month, 1), dt.date(year, month, monthrange(year, month)[1])
-
-
-def _number(text: str) -> int:
-    if text.isdigit():
-        return int(text)
-    numbers = dict(zip("一二两兩三四五六七八九", (1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
-    if "十" in text:
-        left, right = text.split("十", 1)
-        return numbers.get(left, 1) * 10 + numbers.get(right, 0)
-    return numbers.get(text, 1)
-
-
-def resolve_query_time(query: str, *, today: dt.date | None = None) -> QueryTime | None:
-    """Resolve relative periods against the query date; stored source dates are UTC."""
-    today = today or dt.datetime.now(dt.timezone.utc).date()
-    match = _ISO_RE.search(query) or _CHINESE_DATE_RE.search(query)
-    if match:
-        year, month, day = match.groups()
-        try:
-            start = dt.date(int(year or today.year), int(month), int(day or 1))
-            end = start if day else start.replace(day=monthrange(start.year, start.month)[1])
-            if not year and start > today:
-                year = start.year - 1
-                start = dt.date(year, int(month), int(day or 1))
-                end = start if day else start.replace(day=monthrange(year, start.month)[1])
-        except ValueError:
-            return None
-    elif match := _RELATIVE_RE.search(query):
-        token = match.group(0).casefold()
-        if "月" in token or "month" in token:
-            number = re.search(r"\d+|[一二两兩三四五六七八九十]+", token)
-            months = _number(number.group(0)) if number else 1
-            try:
-                start, end = _month_offset(today, -months)
-            except (ValueError, OverflowError):
-                return None
-        elif token in ("去年", "last year"):
-            start, end = dt.date(today.year - 1, 1, 1), dt.date(today.year - 1, 12, 31)
-        elif "week" in token or any(word in token for word in ("周", "週", "星期")):
-            start = today - dt.timedelta(days=today.weekday() + 7)
-            end = start + dt.timedelta(days=6)
-        else:
-            days = 2 if token == "前天" else 0 if token in ("今天", "今日", "today") else 1
-            start = end = today - dt.timedelta(days=days)
-    else:
-        return None
-    return QueryTime(start.isoformat(), end.isoformat(), query[:match.start()] + " " + query[match.end():], bool(_EVENT_QUERY_RE.search(query)))
 
 
 def _db_path() -> str:
@@ -128,21 +61,11 @@ def should_refresh_soon(text: str) -> bool:
     return bool(_URGENT_RE.search(text or ""))
 
 
-def _date_filter(query: str) -> str:
-    if match := _ISO_RE.search(query):
-        return match.group(0)
-    if match := _CHINESE_DATE_RE.search(query):
-        year, month, day = match.groups()
-        return f"{year or ''}-{int(month):02d}" + (f"-{int(day):02d}" if day else "")
-    return ""
-
-
 def wants_history(query: str) -> bool:
     return bool(
         _HISTORY_QUERY_RE.search(query)
         or re.search(r"以前|當時|当时|那時|那时|個月前|个月前|上個月|上个月", query)
-        or _date_filter(query)
-        or _RELATIVE_RE.search(query)
+        or has_time_expression(query)
     )
 
 
@@ -167,9 +90,9 @@ async def _load_page(chat_id: int, user_key: str) -> tuple[int, list[database.Me
         after = int(progress[0]) if progress else 0
         cursor = await db.execute(
             """SELECT id, chat_id, username, content, timestamp, reply_to_username FROM messages
-               WHERE chat_id = ? AND telegram_user_key = ? AND id > ? AND username != ?
+               WHERE chat_id = ? AND telegram_user_key = ? AND (? = 0 OR id > ?) AND username != ?
                ORDER BY id LIMIT ?""",
-            (chat_id, user_key, after, database.BOT_HISTORY_USERNAME, PAGE_SIZE),
+            (chat_id, user_key, after, after, database.BOT_HISTORY_USERNAME, PAGE_SIZE),
         )
         return after, [database.MessageRow(*row) for row in await cursor.fetchall()]
 
@@ -239,7 +162,7 @@ def _parse_records(completion: str, rows: list[database.MessageRow]) -> list[Rec
                 continue
             if not 2 <= len(quote) <= 200 or quote not in source.content[:MAX_SOURCE_CHARS]:
                 continue
-            reported_on = source.timestamp[:10]
+            reported_on = dt.datetime.fromisoformat(source.timestamp).replace(tzinfo=dt.timezone.utc).astimezone(HK).date().isoformat()
             date_field = "effective_on" if kind == "fact" else "occurred_on"
             proposed = item.get(date_field)
             stated_on = proposed if isinstance(proposed, str) and proposed in _explicit_days(quote, reported_on[:4]) else None
@@ -302,7 +225,7 @@ async def _save_record(db: aiosqlite.Connection, chat_id: int, user_key: str, re
            WHERE chat_id = ? AND telegram_user_key = ?""", (chat_id, user_key),
     )
     checkpoint = await cursor.fetchone()
-    if checkpoint and record.source_id <= checkpoint[0]:
+    if checkpoint and 0 < record.source_id <= checkpoint[0]:
         # v7 deduplicated repeated sources, so absence of a source-specific
         # row does NOT prove a new fact is independent of an ended claim.
         # Personal records are retained as-is; replay cannot add renamed keys.
@@ -386,7 +309,7 @@ async def _save_page(
             return False
 
         for record in records:
-            if after < record.source_id <= through:
+            if (after == 0 or after < record.source_id) and record.source_id <= through:
                 await _save_record(db, chat_id, user_key, record)
         await db.commit()
         return True
@@ -484,7 +407,7 @@ async def recall_group_memory(
         return []
     historical = user_key is None if historical is None else historical
     period = resolve_query_time(query, today=today) if historical else None
-    if historical and not period and (_ISO_RE.search(query) or _CHINESE_DATE_RE.search(query) or _RELATIVE_RE.search(query)):
+    if historical and not period and has_time_expression(query):
         return []
     topic = period.topic if period else _CHINESE_DATE_RE.sub(" ", _ISO_RE.sub(" ", query))
     terms = database.history_search_terms(topic)

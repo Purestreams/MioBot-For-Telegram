@@ -304,7 +304,7 @@ def test_existing_fts_index_recovers_writes_missed_during_fallback(db_path, monk
         assert asyncio.run(long_memory.forget_source(-10, 11)) == 1
         fresh = add_source(db_path, -10, "needle added during fallback", "2026-07-01", 12)
         with closing(sqlite3.connect(db_path)) as db:
-            assert db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall() == []
+            assert db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'message_search_%'").fetchall() == []
             # Index stayed intact but missed the intervening writes.
             indexed = {row[0] for row in db.execute("SELECT rowid FROM message_search WHERE message_search MATCH 'needle'")}
             assert gone in indexed and fresh not in indexed

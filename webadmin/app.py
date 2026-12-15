@@ -154,7 +154,7 @@ def create_app() -> FastAPI:
     async def chat_messages(
         chat_id: int,
         limit: int = Query(100, ge=1, le=500),
-        before_id: Optional[int] = Query(default=None, ge=1),
+        before_id: Optional[int] = Query(default=None),
         q: str = "",
         _session: dict[str, Any] = Depends(require_session),
     ) -> dict[str, Any]:

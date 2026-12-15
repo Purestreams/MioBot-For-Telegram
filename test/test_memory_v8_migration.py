@@ -94,7 +94,7 @@ def test_failed_v7_migration_rolls_back_before_stamp_and_can_retry(v7_store, mon
         assert db.execute("SELECT COUNT(*) FROM group_memory_records").fetchone() == (2,)
     database.init_db()
     with closing(sqlite3.connect(v7_store)) as db:
-        assert db.execute("SELECT value FROM db_metadata WHERE key='schema_version'").fetchone() == ("8",)
+        assert db.execute("SELECT value FROM db_metadata WHERE key='schema_version'").fetchone() == (str(database.DB_SCHEMA_VERSION),)
 
 
 @pytest.mark.parametrize("scope", ["group", "personal"])

@@ -72,8 +72,9 @@ async def has_pending(chat_id: int, user_key: str, source_id: int = 0) -> bool:
             """SELECT 1 FROM messages m LEFT JOIN group_memory_progress p
                ON p.chat_id = m.chat_id AND p.telegram_user_key = m.telegram_user_key
                WHERE m.chat_id = ? AND m.telegram_user_key = ? AND m.username != ?
-                 AND ((? > 0 AND m.id = ?) OR (? = 0 AND
-                      m.id > MIN(COALESCE(p.last_message_id, 0), COALESCE(p.shared_last_message_id, 0)))) LIMIT 1""",
+                 AND ((? != 0 AND m.id = ?) OR (? = 0 AND
+                      (p.last_message_id IS NULL OR MIN(p.last_message_id, p.shared_last_message_id) = 0
+                       OR m.id > MIN(p.last_message_id, p.shared_last_message_id)))) LIMIT 1""",
             (chat_id, user_key, database.BOT_HISTORY_USERNAME, source_id, source_id, source_id),
         )
         return await cursor.fetchone() is not None

@@ -60,6 +60,8 @@ from app.reply2message import (
     should_activate_reply,
 )
 from app.rag_embeddings import ensure_fastembed_ready
+from app.history_digest import history_digest, is_overview, search_topic
+from app.history_time import has_time_expression
 from app.long_memory import forget_source, recall_group_memory, resolve_query_time, should_refresh_soon, wants_history
 from app.user_memory import (
     accept_user_memory_candidate,
@@ -1034,7 +1036,7 @@ async def _load_group_reply_memory_context(
             intent=decision.conversation_intent,
         )
         if global_memory:
-            context_lines.append(global_memory)
+            context_lines.append(("Undated group background only, not historical evidence.\n" if historical_query else "") + global_memory)
     except Exception as exc:
         logger.exception("Failed to read global memory context: %s", exc)
 
@@ -1065,7 +1067,7 @@ async def _load_group_reply_memory_context(
     if historical_query:
         try:
             if period := resolve_query_time(historical_query):
-                context_lines.append(f"group_memory_history: requested period {period.start} through {period.end} (UTC); "
+                context_lines.append(f"group_memory_history: requested period {period.start} through {period.end} (Hong Kong); "
                                      + ("events during this period" if period.events_only else "state at period end and dated events"))
             events = await recall_group_memory(chat_id, historical_query)
             if events:
@@ -2082,15 +2084,31 @@ async def _handle_group_ai_reply_pipeline(
         sender_display=sender_display,
         decision=activation_decision,
     )
-    merged_additional_context.extend(
-        await _load_group_reply_memory_context(
-            chat_id=chat_id,
-            memory_subjects=memory_subjects,
-            decision=activation_decision,
-            query_text=memory_query,
-            historical_query=historical_query,
+    period = resolve_query_time(historical_query)
+    overview = period is not None and is_overview(period.topic)
+    history_notice = None
+    if period:
+        try:
+            digest = await history_digest(chat_id, period, exclude_id=message_db_id)
+            merged_additional_context.append(digest.context)
+            if overview and not digest.total:
+                history_notice = f"这个群在 {period.start} 到 {period.end} 没有保存的聊天记录，无法回顾这段时间。"
+        except Exception:
+            logger.exception("History coverage unavailable for chat %s", chat_id)
+            if overview:
+                history_notice = "暂时查不到这个群的历史记录，请稍后再试。"
+    elif has_time_expression(historical_query):
+        history_notice = "没能确定要查的日期，请用具体的年月日或起止日期。"
+    if not overview and not history_notice:
+        merged_additional_context.extend(
+            await _load_group_reply_memory_context(
+                chat_id=chat_id,
+                memory_subjects=memory_subjects,
+                decision=activation_decision,
+                query_text=memory_query,
+                historical_query=historical_query,
+            )
         )
-    )
     merged_additional_context.extend(reply_activation_decision_context_lines(activation_decision))
 
     support_state = _support_state_for(chat_id, telegram_user_key)
@@ -2103,19 +2121,23 @@ async def _handle_group_ai_reply_pipeline(
             ]
         )
 
-    rag_query = _build_rag_query_from_message(
-        activation_decision.rag_query_hint or message_text,
-        additional_context=merged_additional_context,
-        sender_display=sender_display,
-    ) if activation_decision.needs_rag or historical_query else ""
-    history_messages, rag_related_messages = await get_prompt_context_parts(
-        chat_id,
-        query=rag_query,
-        cache_anchor_n=PROMPT_CACHE_ANCHOR_MESSAGES,
-        **({"time_range": (period.start, period.end)} if (period := resolve_query_time(historical_query)) else {}),
-    )
+    if overview or history_notice:
+        # Never substitute recent chat, current facts or undated matches for a period recap.
+        history_messages, rag_related_messages = [f"{sender_display}: {message_text}"], []
+    else:
+        rag_query = _build_rag_query_from_message(
+            activation_decision.rag_query_hint or message_text,
+            additional_context=merged_additional_context,
+            sender_display=sender_display,
+        ) if activation_decision.needs_rag or historical_query else ""
+        history_messages, rag_related_messages = await get_prompt_context_parts(
+            chat_id,
+            query=search_topic(period.topic) if period else rag_query,
+            cache_anchor_n=0 if period else PROMPT_CACHE_ANCHOR_MESSAGES,
+            **({"time_range": (period.start, period.end), "recent_n": 1} if period else {}),
+        )
 
-    generated_reply = await generate_group_reply(
+    generated_reply = history_notice or await generate_group_reply(
         message_history=history_messages,
         rag_related_messages=rag_related_messages,
         additional_context=merged_additional_context or None,
@@ -2160,7 +2182,7 @@ async def _handle_group_ai_reply_pipeline(
 
     if ai_reply:
         try:
-            sticker_reply = await _choose_sticker_reply_candidate(
+            sticker_reply = None if overview or history_notice else await _choose_sticker_reply_candidate(
                 update=update,
                 context=context,
                 message_text=message_text,
